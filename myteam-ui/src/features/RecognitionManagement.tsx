@@ -18,13 +18,15 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
   const [totalPages, setTotalPages] = useState(1);
   const [sortField, setSortField] = useState('date');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
+  // Add a state for the current user's full name
+  const [currentUserFullName, setCurrentUserFullName] = useState('');
   // Create form state
   const [createForm, setCreateForm] = useState({
     recognitionTypeName: '',
     category: '',
     level: '',
     awardPoints: '',
-    senderName: '',
+    senderName: '', // will be set after fetching employees
     recipientName: '',
     message: '',
   });
@@ -39,6 +41,11 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
   const [search, setSearch] = useState('');
 
   const [scopeNames, setScopeNames] = useState<string[]>([]);
+  // Add a state for all employee names
+  const [allEmployeeNames, setAllEmployeeNames] = useState<string[]>([]);
+  // State for recognition types and categories
+  const [recognitionTypes, setRecognitionTypes] = useState<string[]>([]);
+  const [allCategories, setAllCategories] = useState<string[]>([]);
   const norm = (v: any) => (typeof v === 'string' ? v.trim().toLowerCase() : v ?? '');
 
   const sortableColumns = [
@@ -64,23 +71,40 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
       const list: any[] = Array.isArray(res.data) ? res.data : (res.data.content || []);
       const names = new Set<string>();
       const fullName = (e: any) => [e.firstName, e.lastName].filter(Boolean).join(' ').trim();
+      let foundFullName = '';
+      // Populate all employee names for dropdown
+      setAllEmployeeNames(list.map(fullName).filter(Boolean));
       if (user.role === 'employee') {
         const selfEmp = list.find((e: any) => norm(e.email) === norm(user.email));
-        if (selfEmp) names.add(fullName(selfEmp));
+        if (selfEmp) {
+          names.add(fullName(selfEmp));
+          foundFullName = fullName(selfEmp);
+        }
       } else if (user.role === 'teamlead') {
         const tl = list.find((e: any) => norm(e.email) === norm(user.email));
         const managerId = tl?.id ?? tl?.employeeId ?? tl?.managerId ?? null;
         list.filter((e: any) => e.managerId === managerId).forEach((e: any) => names.add(fullName(e)));
-        if (tl) names.add(fullName(tl));
+        if (tl) {
+          names.add(fullName(tl));
+          foundFullName = fullName(tl);
+        }
       } else if (user.role === 'manager') {
         const mgr = list.find((e: any) => norm(e.email) === norm(user.email));
         const unitId = mgr?.unitId ?? user.unitId;
         list.filter((e: any) => String(e.unitId) === String(unitId)).forEach((e: any) => names.add(fullName(e)));
-        if (mgr) names.add(fullName(mgr));
+        if (mgr) {
+          names.add(fullName(mgr));
+          foundFullName = fullName(mgr);
+        }
       }
       setScopeNames(Array.from(names));
+      setCurrentUserFullName(foundFullName); // set the full name for sender
+      setCreateForm(form => ({ ...form, senderName: foundFullName })); // update senderName in form
     }).catch(() => {
       setScopeNames([]);
+      setCurrentUserFullName('');
+      setCreateForm(form => ({ ...form, senderName: '' }));
+      setAllEmployeeNames([]);
     });
   }, [user]);
 
@@ -105,6 +129,43 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
       setLoading(false);
     }
   };
+
+  // Fetch recognition types and categories on mount
+  useEffect(() => {
+    // Fetch recognition types from backend
+    axios.get('/recognition-types').then(res => {
+      let types: any[] = [];
+      if (Array.isArray(res.data)) {
+        types = res.data;
+      } else if (res.data && Array.isArray(res.data.content)) {
+        types = res.data.content;
+      } else if (res.data && Array.isArray(res.data.data)) {
+        types = res.data.data;
+      } else if (res.data && Array.isArray(res.data.results)) {
+        types = res.data.results;
+      }
+      // fallback static types if nothing from backend
+      if (!types.length) {
+        console.warn('No types from backend, using fallback static types.');
+        setRecognitionTypes(['award', 'ecard', 'ecard with points']);
+        return;
+      }
+      // If types are objects, map to string; if already strings, use as is
+      const typeNames = types.map((t: any) =>
+        typeof t === 'string' ? t.trim() : (t.name || t.recognitionTypeName || t.type)?.toString().trim()
+      ).filter(Boolean);
+      setRecognitionTypes(typeNames.length ? typeNames : ['award', 'ecard', 'ecard with points']);
+    }).catch(() => {
+      // fallback static types on error
+      console.warn('Error fetching types, using fallback static types.');
+      setRecognitionTypes(['award', 'ecard', 'ecard with points']);
+    });
+    // Fetch all categories from recognitions (or use a static list if needed)
+    axios.get('/recognitions?page=0&size=10000').then(res => {
+      const data = Array.isArray(res.data) ? res.data : (res.data.content || []);
+      setAllCategories(Array.from(new Set(data.map((rec: any) => rec.category).filter(Boolean))));
+    }).catch(() => setAllCategories([]));
+  }, []);
 
   useEffect(() => {
     fetchAllRecognitions();
@@ -211,7 +272,30 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
 
   // Create recognition handler
   const handleCreateInputChange = (e: React.ChangeEvent<HTMLInputElement> | React.ChangeEvent<HTMLSelectElement>) => {
-    setCreateForm({ ...createForm, [e.target.name]: e.target.value });
+    const { name, value } = e.target;
+    // If type changes, reset level and points as needed
+    if (name === 'recognitionTypeName') {
+      let newForm = { ...createForm, recognitionTypeName: value };
+      if (value === 'award') {
+        newForm = { ...newForm, level: '', awardPoints: '' };
+      } else if (value === 'ecard with points') {
+        newForm = { ...newForm, level: '', awardPoints: '' };
+      } else if (value === 'ecard') {
+        newForm = { ...newForm, level: '', awardPoints: '' };
+      }
+      setCreateForm(newForm);
+      return;
+    }
+    // If level changes for award, set points automatically
+    if (name === 'level' && createForm.recognitionTypeName === 'award') {
+      let points = '';
+      if (value === 'gold') points = '30';
+      else if (value === 'silver') points = '25';
+      else if (value === 'bronze') points = '20';
+      setCreateForm({ ...createForm, level: value, awardPoints: points });
+      return;
+    }
+    setCreateForm({ ...createForm, [name]: value });
   };
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -219,19 +303,17 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
     setCreateError('');
     setCreateSuccess('');
     try {
-      // You may need to map names to IDs/UUIDs in a real app
       await axios.post('/recognitions', {
         recognitionTypeName: createForm.recognitionTypeName,
         category: createForm.category,
         level: createForm.level,
         awardPoints: Number(createForm.awardPoints),
-        senderName: createForm.senderName,
+        senderName: currentUserFullName, // always from employee list
         recipientName: createForm.recipientName,
         message: createForm.message,
       });
       setCreateSuccess('Recognition created successfully');
-      setCreateForm({ recognitionTypeName: '', category: '', level: '', awardPoints: '', senderName: '', recipientName: '', message: '' });
-      // Reload recognitions
+      setCreateForm({ recognitionTypeName: '', category: '', level: '', awardPoints: '', senderName: currentUserFullName, recipientName: '', message: '' });
       setTimeout(() => window.location.reload(), 500); // quick reload for demo
     } catch (err: any) {
       setCreateError('Failed to create recognition');
@@ -272,12 +354,52 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
       {createError && <div style={{ color: 'red', marginBottom: 10, fontSize: '1rem', textAlign: 'center' }}>{createError}</div>}
       {createSuccess && <div style={{ color: 'green', marginBottom: 10, fontSize: '1rem', textAlign: 'center' }}>{createSuccess}</div>}
       <form onSubmit={handleCreate} style={{ width: '100%', display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 20, alignItems: 'center', background: '#fff', padding: 10, borderRadius: 8, boxShadow: '0 2px 8px #e0e0e0', fontSize: '0.7rem', justifyContent: 'center' }}>
-        <input name="recognitionTypeName" placeholder="Type" value={createForm.recognitionTypeName} onChange={handleCreateInputChange} required style={{ flex: '1 1 100px', fontSize: '0.7rem', padding: 6 }} />
-        <input name="category" placeholder="Category" value={createForm.category} onChange={handleCreateInputChange} required style={{ flex: '1 1 100px', fontSize: '0.7rem', padding: 6 }} />
-        <input name="level" placeholder="Level" value={createForm.level} onChange={handleCreateInputChange} style={{ flex: '1 1 70px', fontSize: '0.7rem', padding: 6 }} />
-        <input name="awardPoints" placeholder="Points" value={createForm.awardPoints} onChange={handleCreateInputChange} style={{ flex: '1 1 70px', fontSize: '0.7rem', padding: 6 }} />
-        <input name="senderName" placeholder="Sender Name" value={createForm.senderName} onChange={handleCreateInputChange} required style={{ flex: '1 1 100px', fontSize: '0.7rem', padding: 6 }} />
-        <input name="recipientName" placeholder="Recipient Name" value={createForm.recipientName} onChange={handleCreateInputChange} required style={{ flex: '1 1 100px', fontSize: '0.7rem', padding: 6 }} />
+        {/* Type Dropdown - always from recognition types table */}
+        <select name="recognitionTypeName" value={createForm.recognitionTypeName} onChange={handleCreateInputChange} required style={{ flex: '1 1 100px', fontSize: '0.7rem', padding: 6, border: recognitionTypes.length === 0 ? '2px solid red' : undefined }}>
+          <option value="" disabled>Select Type</option>
+          {recognitionTypes.map(type => (
+            <option key={type} value={type}>{type}</option>
+          ))}
+        </select>
+        {recognitionTypes.length === 0 && (
+          <span style={{ color: 'red', fontSize: '0.8rem', marginLeft: 8 }}>No types found. Please check backend or fallback is used.</span>
+        )}
+        {/* Category Dropdown - all possible values */}
+        <select name="category" value={createForm.category} onChange={handleCreateInputChange} required style={{ flex: '1 1 100px', fontSize: '0.7rem', padding: 6 }}>
+          <option value="" disabled>Select Category</option>
+          {allCategories.map(category => (
+            <option key={category} value={category}>{category}</option>
+          ))}
+        </select>
+        {/* Level Dropdown - only for type 'award' */}
+        {createForm.recognitionTypeName === 'award' && (
+          <select name="level" value={createForm.level} onChange={handleCreateInputChange} required style={{ flex: '1 1 70px', fontSize: '0.7rem', padding: 6 }}>
+            <option value="" disabled>Select Level</option>
+            <option value="gold">Gold</option>
+            <option value="silver">Silver</option>
+            <option value="bronze">Bronze</option>
+          </select>
+        )}
+        {/* Points Dropdown/Field - logic based on type */}
+        {createForm.recognitionTypeName === 'award' && (
+          <input name="awardPoints" value={createForm.awardPoints} readOnly style={{ flex: '1 1 70px', fontSize: '0.7rem', padding: 6, background: '#f0f0f0' }} placeholder="Points" />
+        )}
+        {createForm.recognitionTypeName === 'ecard with points' && (
+          <select name="awardPoints" value={createForm.awardPoints} onChange={handleCreateInputChange} required style={{ flex: '1 1 70px', fontSize: '0.7rem', padding: 6 }}>
+            <option value="" disabled>Select Points</option>
+            <option value="5">5</option>
+            <option value="10">10</option>
+            <option value="15">15</option>
+          </select>
+        )}
+        {/* For ecard, no points field shown */}
+        {/* Sender Name removed, now set from current user */}
+        <select name="recipientName" value={createForm.recipientName} onChange={handleCreateInputChange} required style={{ flex: '1 1 100px', fontSize: '0.7rem', padding: 6 }}>
+          <option value="" disabled>Select Recipient</option>
+          {allEmployeeNames.filter(n => n && n !== currentUserFullName).map(name => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </select>
         <input name="message" placeholder="Message" value={createForm.message} onChange={handleCreateInputChange} required style={{ flex: '2 1 160px', fontSize: '0.7rem', padding: 6 }} />
         <div style={{ flex: '1 1 100%', display: 'flex', justifyContent: 'center', gap: 10 }}>
           <button type="submit" disabled={creating} style={{ background: '#1976d2', color: '#fff', border: 'none', borderRadius: 6, padding: '7px 14px', fontSize: '0.7rem', cursor: 'pointer', fontWeight: 500 }}>Create</button>
