@@ -7,6 +7,8 @@ export type AuthUser = {
   isAuthenticated: boolean;
   unitId?: string; // Add this if your backend provides it
   teamleadId?: string; // Add this if your backend provides it
+  teamMemberEmails?: string[]; // Added for team recognitions
+  unitMemberEmails?: string[]; // Added for unit recognitions
 };
 
 const AuthContext = createContext<{
@@ -29,6 +31,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated: true,
         unitId: res.data.unitId, // if available
         teamleadId: res.data.teamleadId, // if available
+        teamMemberEmails: res.data.teamMemberEmails, // if available
+        unitMemberEmails: res.data.unitMemberEmails, // if available
       });
     }).catch(() => {
       setUser(null);

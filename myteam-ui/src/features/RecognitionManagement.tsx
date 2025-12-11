@@ -422,21 +422,6 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
         </div>
       </div>
       )}
-      {/* Move search box below the page section */}
-      <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, width: '100%' }}>
-        <input
-          type="text"
-          value={search}
-          onChange={e => setSearch(e.target.value)}
-          placeholder="Search recognitions..."
-          style={{ padding: '7px 12px', fontSize: '0.8rem', borderRadius: 6, border: '1px solid #ccc', width: 220 }}
-        />
-        {filterValue && (
-          <button onClick={clearAllFilters} style={{ padding: '7px 14px', fontSize: '0.8rem', borderRadius: 6, background: '#f5f7fa', border: '1px solid #888', color: '#333', fontWeight: 500, cursor: 'pointer' }}>
-            Clear Filters
-          </button>
-        )}
-      </div>
       {showTable && (
       <table style={{ width: '100%', fontSize: '0.7rem', background: '#fff', borderRadius: 8, boxShadow: '0 2px 8px #e0e0e0' }}>
         <thead>

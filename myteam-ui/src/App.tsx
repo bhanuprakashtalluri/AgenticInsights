@@ -3,7 +3,7 @@ import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import LoginPage from './pages/LoginPage';
 import Dashboard from './pages/Dashboard';
 import NotFound from './pages/NotFound';
-import RecognitionsPage from './pages/RecognitionsPage';
+import RecognitionsPage from './pages/SendRecognitionsPage';
 import EmployeesPage from './pages/EmployeesPage';
 import LeaderboardPage from './pages/LeaderboardPage';
 import RecognitionTypesPage from './pages/RecognitionTypesPage';

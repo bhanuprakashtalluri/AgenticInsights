@@ -14,25 +14,28 @@ const Sidebar: React.FC = () => {
     navLinks = [{ to: '/login', label: 'Login' }];
   } else if (user.role === 'employee') {
     navLinks = [
-      { to: '/my-dashboard', label: 'My Dashboard' },
       { to: '/leaderboard', label: 'Leaderboard' },
-      { to: '/recognitions', label: 'Recognitions' },
+      { to: '/recognitions', label: 'Send Recognitions' },
+      { to: '/my-dashboard', label: 'My Dashboard' },
+      { to: '/my-recognitions', label: 'My Recognitions' },
     ];
   } else if (user.role === 'teamlead') {
     navLinks = [
+      { to: '/leaderboard', label: 'Leaderboard' },
+      { to: '/recognitions', label: 'Send Recognitions' },
       { to: '/my-dashboard', label: 'My Dashboard' },
       { to: '/team-dashboard', label: 'Team Dashboard' },
-      { to: '/leaderboard', label: 'Leaderboard' },
-      { to: '/recognitions', label: 'Recognitions' },
+        { to: '/my-recognitions', label: 'My Recognitions' },
+        { to: '/team-recognitions', label: 'Team Recognitions' },
     ];
   } else if (user.role === 'manager') {
     navLinks = [
+      { to: '/leaderboard', label: 'Leaderboard' },
+      { to: '/recognitions', label: 'Send Recognitions' },
       { to: '/my-dashboard', label: 'My Dashboard' },
       { to: '/unit-dashboard', label: 'Unit Dashboard' },
-      { to: '/leaderboard', label: 'Leaderboard' },
-      { to: '/recognitions', label: 'Recognitions' },
-      { to: '/employees', label: 'Employees' },
-      { to: '/recognition-types', label: 'Recognition Types' },
+        { to: '/my-recognitions', label: 'My Recognitions' },
+        { to: '/unit-recognitions', label: 'Unit Recognitions' },
     ];
   } else if (user.role === 'admin') {
     // Admin sees the generic Dashboard and all management pages
@@ -40,7 +43,7 @@ const Sidebar: React.FC = () => {
       { to: '/', label: 'Dashboard' },
       { to: '/leaderboard', label: 'Leaderboard' },
       { to: '/employees', label: 'Employees' },
-      { to: '/recognitions', label: 'Recognitions' },
+      { to: '/recognitions', label: 'Send Recognitions' },
       { to: '/recognition-types', label: 'Recognition Types' },
     ];
   }
