@@ -1,6 +1,8 @@
 import React from 'react';
 import { sendChatMessage, getChatHistory } from '../services/chatbot';
 import { useAuth } from '../services/auth';
+import PersonIcon from '@mui/icons-material/Person';
+import SmartToyIcon from '@mui/icons-material/SmartToy';
 
 const containerStyle: React.CSSProperties = {
   position: 'fixed',
@@ -37,6 +39,11 @@ const bubbleBot: React.CSSProperties = {
   background: '#f5f5f5', padding: '8px 10px', borderRadius: 8, margin: '6px 0', alignSelf: 'flex-start'
 };
 
+const rowStyle: React.CSSProperties = { display: 'flex', alignItems: 'flex-start', gap: 8 };
+const iconUserStyle: React.CSSProperties = { color: '#2f6db2' };
+const iconBotStyle: React.CSSProperties = { color: '#555' };
+const timestampStyle: React.CSSProperties = { fontSize: '0.7rem', color: '#777', marginTop: 4 };
+
 const ChatbotWidget: React.FC = () => {
   const { user } = useAuth();
   const [open, setOpen] = React.useState(true);
@@ -62,26 +69,34 @@ const ChatbotWidget: React.FC = () => {
   const send = async () => {
     const q = text.trim();
     if (!q) return;
-    setMessages(prev => [...prev, { role: 'user', text: q }]);
+    const now = new Date().toISOString();
+    setMessages(prev => [...prev, { role: 'user', text: q, at: now }]);
     setText('');
     setLoading(true);
     try {
       const resp = await sendChatMessage(q);
       const reply = resp.reply || 'Done.';
       const items = Array.isArray(resp.items) ? resp.items : [];
-      setMessages(prev => [...prev, { role: 'bot', text: reply }]);
+      const botNow = new Date().toISOString();
+      setMessages(prev => [...prev, { role: 'bot', text: reply, at: botNow }]);
       if (items.length > 0) {
         const formatted = items.map((it: any) => {
           const date = it.sentAt ? new Date(it.sentAt).toLocaleString() : '-';
           return `#${it.id} • ${it.recognitionTypeName || '-'} • ${it.awardPoints || 0} pts\nFrom: ${it.senderName || '-'} → To: ${it.recipientName || '-'}\nStatus: ${it.approvalStatus || '-'} • Date: ${date}\nMessage: ${it.message || '-'}`;
         }).join('\n\n');
-        setMessages(prev => [...prev, { role: 'bot', text: formatted }]);
+        const botNow2 = new Date().toISOString();
+        setMessages(prev => [...prev, { role: 'bot', text: formatted, at: botNow2 }]);
       }
     } catch (e) {
-      setMessages(prev => [...prev, { role: 'bot', text: 'Sorry, the chatbot is unavailable right now.' }]);
+      const botErrNow = new Date().toISOString();
+      setMessages(prev => [...prev, { role: 'bot', text: 'Sorry, the chatbot is unavailable right now.', at: botErrNow }]);
     } finally {
       setLoading(false);
     }
+  };
+
+  const clearLocal = () => {
+    setMessages([]);
   };
 
   return (
@@ -92,11 +107,21 @@ const ChatbotWidget: React.FC = () => {
           <div ref={scrollerRef} style={messagesStyle}>
             <div style={{ display: 'flex', flexDirection: 'column' }}>
               {messages.map((m, idx) => (
-                <div key={idx} style={m.role === 'user' ? bubbleUser : bubbleBot}>
-                  {m.text}
+                <div key={idx} style={rowStyle}>
+                  {m.role === 'bot' && <SmartToyIcon fontSize="small" style={iconBotStyle} />}
+                  <div style={m.role === 'user' ? bubbleUser : bubbleBot}>
+                    {m.text}
+                    {m.at && <div style={timestampStyle}>{new Date(m.at).toLocaleString()}</div>}
+                  </div>
+                  {m.role === 'user' && <PersonIcon fontSize="small" style={iconUserStyle} />}
                 </div>
               ))}
-              {loading && <div style={bubbleBot}>Thinking…</div>}
+              {loading && (
+                <div style={rowStyle}>
+                  <SmartToyIcon fontSize="small" style={iconBotStyle} />
+                  <div style={bubbleBot}>Thinking…</div>
+                </div>
+              )}
             </div>
           </div>
           <div style={inputBarStyle}>
@@ -109,6 +134,7 @@ const ChatbotWidget: React.FC = () => {
               style={{ flex: 1, padding: '8px 10px', border: '1px solid #ccc', borderRadius: 8 }}
             />
             <button onClick={send} disabled={loading} style={{ padding: '8px 12px', borderRadius: 8, background: '#2f6db2', color: '#fff', border: 'none' }}>Send</button>
+            <button onClick={clearLocal} disabled={loading} style={{ padding: '8px 12px', borderRadius: 8, background: '#888', color: '#fff', border: 'none' }}>Clear</button>
           </div>
         </div>
       )}

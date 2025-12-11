@@ -1,7 +1,9 @@
 package org.example.controller;
 
 import org.example.service.ChatHistoryService;
+import org.example.service.CreateRecognitionService;
 import org.example.service.NLPService;
+import org.example.service.RecognitionQueryService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -16,9 +18,11 @@ import java.util.Map;
 public class ChatbotController {
     private final NLPService nlp;
     private final ChatHistoryService history;
+    private final RecognitionQueryService queryService;
+    private final CreateRecognitionService createService;
 
-    public ChatbotController(NLPService nlp, ChatHistoryService history) {
-        this.nlp = nlp; this.history = history;
+    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService) {
+        this.nlp = nlp; this.history = history; this.queryService = queryService; this.createService = createService;
     }
 
     public record ChatRequest(String message) {}
@@ -55,7 +59,7 @@ public class ChatbotController {
             case "reject":
                 return new ChatResponse(rejectReply(e, auth), List.of(), e);
             case "create":
-                return new ChatResponse("Creation via chat will be implemented. Provide: recipient, type, points, and message.", List.of(), e);
+                return new ChatResponse(createService.create(e, org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication()), List.of(), e);
             default:
                 return new ChatResponse("Hi! Try queries like: 'Show all pending recognitions', 'Show all recognitions from David', 'Approve recognition 123 with message \"Great work\"'.", List.of(), e);
         }
@@ -69,22 +73,7 @@ public class ChatbotController {
         if (e.containsKey("senderName")) sb.append(" from ").append(e.get("senderName"));
         if (e.containsKey("recipientName")) sb.append(" of ").append(e.get("recipientName"));
         sb.append(". Results will include full details.");
-
-        // TODO: Integrate with real recognition service/repo. For now, return demo items filtered by parsed entities.
-        List<Map<String, Object>> items = new ArrayList<>();
-        // Demo item for visibility
-        Map<String, Object> demo = new HashMap<>();
-        demo.put("id", 123);
-        demo.put("recognitionTypeName", "Kudos");
-        demo.put("category", "Appreciation");
-        demo.put("level", "Team");
-        demo.put("awardPoints", 10);
-        demo.put("senderName", e.getOrDefault("senderName", "You"));
-        demo.put("recipientName", e.getOrDefault("recipientName", "Teammate"));
-        demo.put("message", "Great work on the Q4 release!");
-        demo.put("sentAt", System.currentTimeMillis());
-        demo.put("approvalStatus", e.getOrDefault("status", "APPROVED"));
-        items.add(demo);
+        List<Map<String, Object>> items = queryService.search(e, org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication());
         return new ChatResponse(sb.toString(), items, e);
     }
 

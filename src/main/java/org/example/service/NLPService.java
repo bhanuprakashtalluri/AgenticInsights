@@ -101,6 +101,27 @@ public class NLPService {
         if (q.contains("team")) entities.put("scope", "TEAM");
         if (q.contains("unit")) entities.put("scope", "UNIT");
 
+        // Level keywords
+        if (tset.contains("gold")) entities.put("level", "Gold");
+        else if (tset.contains("silver")) entities.put("level", "Silver");
+        else if (tset.contains("bronze")) entities.put("level", "Bronze");
+        // Type keywords (simple)
+        if (tset.contains("award")) entities.put("type", "Award");
+        else if (tset.contains("kudos")) entities.put("type", "Kudos");
+        else if (tset.contains("appreciation")) entities.put("type", "Appreciation");
+
+        // Recipient name heuristic: first two tokens if not explicitly 'from/of'
+        if (!entities.containsKey("recipientName")) {
+            String[] toks = tokens;
+            if (toks.length >= 2) {
+                String candidate = (toks[0] + " " + toks[1]).trim();
+                // avoid capturing verbs like 'show', 'approve'
+                if (!containsAny(Set.of(toks[0]), List.of("show","search","approve","reject","create","send","award"))) {
+                    entities.put("recipientName", candidate);
+                }
+            }
+        }
+
         result.put("intent", intent);
         result.put("entities", entities);
         return result;
