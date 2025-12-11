@@ -422,6 +422,8 @@ const RecognitionManagement: React.FC<RecognitionManagementProps> = ({ showTable
         </div>
       </div>
       )}
+      {/* Move search box below the page section */}
+      {/* Search field removed */}
       {showTable && (
       <table style={{ width: '100%', fontSize: '0.7rem', background: '#fff', borderRadius: 8, boxShadow: '0 2px 8px #e0e0e0' }}>
         <thead>

@@ -7,51 +7,159 @@ const cardStyle: React.CSSProperties = {
   background: '#fff',
   borderRadius: 10,
   boxShadow: '0 2px 8px #e0e0e0',
-  padding: 24,
+  padding: 40,
   marginBottom: 32,
-  maxWidth: 900,
+  maxWidth: 1400,
   marginLeft: 'auto',
   marginRight: 'auto',
 };
 
 const tableStyle: React.CSSProperties = {
   width: '100%',
-  fontSize: '0.95rem',
-  background: '#f9f9fb',
+  fontSize: '0.85rem',
+  background: '#fff',
   borderRadius: 8,
   marginBottom: 24,
   borderCollapse: 'separate' as 'separate',
   borderSpacing: 0,
+  boxShadow: '0 2px 8px #e0e0e0',
 };
 
 const thStyle: React.CSSProperties = {
+  padding: '10px 12px',
+  textAlign: 'center',
   background: '#8da1bd',
   color: '#fff',
-  padding: 10,
-  textAlign: 'left' as 'left',
   fontWeight: 600,
-  borderTopLeftRadius: 8,
-  borderTopRightRadius: 8,
+  fontSize: '0.95rem',
+  verticalAlign: 'middle',
+  minHeight: 44,
 };
 
 const tdStyle: React.CSSProperties = {
-  padding: 10,
+  padding: '8px 12px',
   borderBottom: '1px solid #e0e0e0',
+  fontSize: '0.85rem',
+  textAlign: 'center',
+  verticalAlign: 'middle',
 };
+
+const tableColumns = [
+  { key: 'id', label: 'ID' },
+  { key: 'recognitionTypeName', label: 'Type' },
+  { key: 'category', label: 'Category' },
+  { key: 'level', label: 'Level' },
+  { key: 'awardPoints', label: 'Points' },
+  { key: 'senderName', label: 'Sender' },
+  { key: 'recipientName', label: 'Recipient' },
+  { key: 'message', label: 'Message' },
+  { key: 'sentAt', label: 'Date' },
+  { key: 'approvalStatus', label: 'Status' },
+];
+const filterableKeys = ["recognitionTypeName", "category", "level", "approvalStatus"];
+const sortableArrowKeys = ["id", "awardPoints", "sentAt"];
 
 const MyRecognitions: React.FC = () => {
   const { user } = useAuth();
   const [myRecognitions, setMyRecognitions] = React.useState<any[]>([]);
+  const [sortField, setSortField] = React.useState('sentAt');
+  const [sortOrder, setSortOrder] = React.useState<'asc' | 'desc'>('desc');
+  const [filterField, setFilterField] = React.useState<string | null>(null);
+  const [filterValue, setFilterValue] = React.useState<string | null>(null);
+  const filterDropdownRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
     if (!user) return;
-    fetch(`/recognitions?page=0&size=10000`)
+    // Fetch employees to get full name for logged-in user
+    fetch(`/employees?page=0&size=10000`)
       .then(res => res.json())
-      .then(dataRaw => {
-        const data = Array.isArray(dataRaw) ? dataRaw : (dataRaw.content || []);
-        setMyRecognitions(data.filter((rec: any) => rec.senderEmail === user.email || rec.recipientEmail === user.email));
+      .then(empRaw => {
+        const employees = Array.isArray(empRaw) ? empRaw : (empRaw.content || []);
+        const self = employees.find((e: any) => e.email === user.email);
+        const userFullName = self ? `${self.firstName} ${self.lastName}`.trim() : '';
+        fetch(`/recognitions?page=0&size=10000`)
+          .then(res => res.json())
+          .then(dataRaw => {
+            const data = Array.isArray(dataRaw) ? dataRaw : (dataRaw.content || []);
+            setMyRecognitions(data.filter((rec: any) => {
+              return rec.senderName === userFullName || rec.recipientName === userFullName;
+            }));
+          });
       });
   }, [user]);
+
+  React.useEffect(() => {
+    if (!filterField) return;
+    function handleClickOutside(event: MouseEvent) {
+      if (
+        filterDropdownRef.current &&
+        !filterDropdownRef.current.contains(event.target as Node)
+      ) {
+        setFilterField(null);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [filterField]);
+
+  const getUniqueValues = (field: string) => {
+    return Array.from(new Set(myRecognitions.map(rec => rec[field] || '-'))).filter(v => v !== undefined && v !== null);
+  };
+
+  const clearAllFilters = () => {
+    setFilterValue(null);
+    setFilterField(null);
+  };
+
+  const handleHeaderClick = (col: any) => {
+    if (filterableKeys.includes(col.key)) {
+      setFilterField(col.key);
+    } else if (["senderName", "recipientName", "rejectionReason", "message"].includes(col.key)) {
+      return;
+    } else if (sortableArrowKeys.includes(col.key)) {
+      if (sortField === col.key) {
+        setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc');
+      } else {
+        setSortField(col.key);
+        setSortOrder('asc');
+      }
+    } else {
+      return;
+    }
+  };
+
+  const getFilteredRecognitions = () => {
+    let filtered = myRecognitions;
+    if (filterField && filterValue) {
+      filtered = filtered.filter(rec => (rec[filterField] || '-') === filterValue);
+    }
+    return filtered;
+  };
+
+  const getSortedRecognitions = () => {
+    return [...getFilteredRecognitions()].sort((a, b) => {
+      let aVal = a[sortField];
+      let bVal = b[sortField];
+      if (sortField === 'sentAt') {
+        aVal = a.sentAt || a.createdAt || 0;
+        bVal = b.sentAt || b.createdAt || 0;
+      }
+      if (aVal === undefined || aVal === null) aVal = '';
+      if (bVal === undefined || bVal === null) bVal = '';
+      if (["id", "awardPoints", "sentAt"].includes(sortField)) {
+        aVal = Number(aVal);
+        bVal = Number(bVal);
+      } else {
+        aVal = String(aVal).toLowerCase();
+        bVal = String(bVal).toLowerCase();
+      }
+      if (aVal < bVal) return sortOrder === 'asc' ? -1 : 1;
+      if (aVal > bVal) return sortOrder === 'asc' ? 1 : -1;
+      return 0;
+    });
+  };
 
   if (!user) {
     return <Navigate to="/recognitions" replace />;
@@ -68,24 +176,61 @@ const MyRecognitions: React.FC = () => {
           <table style={tableStyle}>
             <thead>
               <tr>
-                <th style={thStyle}>Sender</th>
-                <th style={thStyle}>Recipient</th>
-                <th style={thStyle}>Message</th>
-                <th style={thStyle}>Points</th>
-                <th style={thStyle}>Date</th>
+                {tableColumns.map((col, idx) => (
+                  <th
+                    key={col.key}
+                    style={{
+                      ...thStyle,
+                      borderTopLeftRadius: idx === 0 ? 8 : 0,
+                      borderTopRightRadius: idx === tableColumns.length - 1 ? 8 : 0,
+                    }}
+                    onClick={() => handleHeaderClick(col)}
+                  >
+                    {col.label}
+                    {filterableKeys.includes(col.key) && (
+                      <span style={{ color: '#000000', marginLeft: 6, fontSize: '1rem', verticalAlign: 'middle' }}>●</span>
+                    )}
+                    {sortableArrowKeys.includes(col.key) && (
+                      <span style={{ marginLeft: 4, color: sortField === col.key ? '#bbb' : '#050505', fontWeight: 700, fontSize: '1rem', cursor: 'pointer' }}>
+                        {sortField === col.key ? (sortOrder === 'asc' ? '▲' : '▼') : '▲▼'}
+                      </span>
+                    )}
+                    {filterField === col.key && filterableKeys.includes(col.key) && (
+                      <div ref={filterDropdownRef} style={{ position: 'absolute', top: '100%', left: 0, background: '#fff', border: '1px solid #ccc', borderRadius: 8, zIndex: 1000, minWidth: 160, boxShadow: '0 2px 16px #b0b0b0', padding: 10 }}>
+                        <div style={{ marginBottom: 4, fontWeight: 600, fontSize: '0.9rem', textAlign: 'center' }}>Filter {col.label}</div>
+                        <div style={{ maxHeight: 180, overflowY: 'auto' }}>
+                          {getUniqueValues(col.key).map(val => (
+                            <div key={val} style={{ padding: '6px 10px', cursor: 'pointer', background: filterValue === val ? '#e0e0e0' : '#fff', borderRadius: 6, marginBottom: 2, fontSize: '0.85rem', textAlign: 'center' }}
+                              onClick={() => { setFilterValue(val); setFilterField(null); }}>
+                              {val}
+                            </div>
+                          ))}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          <button onClick={clearAllFilters} style={{ fontSize: '0.8rem', padding: '3px 8px', borderRadius: 6, border: '1px solid #888', background: '#f5f7fa', cursor: 'pointer' }}>Clear Filters</button>
+                        </div>
+                      </div>
+                    )}
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody>
-              {myRecognitions.length === 0 ? (
-                <tr><td colSpan={5} style={tdStyle}>No recognitions found.</td></tr>
+              {getSortedRecognitions().length === 0 ? (
+                <tr><td colSpan={tableColumns.length} style={tdStyle}>No recognitions found.</td></tr>
               ) : (
-                myRecognitions.map((rec, i) => (
+                getSortedRecognitions().map((rec, i) => (
                   <tr key={i}>
+                    <td style={tdStyle}>{rec.id}</td>
+                    <td style={tdStyle}>{rec.recognitionTypeName || '-'}</td>
+                    <td style={tdStyle}>{rec.category || '-'}</td>
+                    <td style={tdStyle}>{rec.level || '-'}</td>
+                    <td style={tdStyle}>{rec.awardPoints || '-'}</td>
                     <td style={tdStyle}>{rec.senderName || '-'}</td>
                     <td style={tdStyle}>{rec.recipientName || '-'}</td>
                     <td style={tdStyle}>{rec.message || '-'}</td>
-                    <td style={tdStyle}>{rec.awardPoints || '-'}</td>
                     <td style={tdStyle}>{rec.sentAt ? new Date(rec.sentAt * 1000).toLocaleDateString() : '-'}</td>
+                    <td style={tdStyle}>{rec.approvalStatus || '-'}</td>
                   </tr>
                 ))
               )}

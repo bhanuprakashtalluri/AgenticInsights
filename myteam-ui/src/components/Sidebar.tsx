@@ -23,19 +23,20 @@ const Sidebar: React.FC = () => {
     navLinks = [
       { to: '/leaderboard', label: 'Leaderboard' },
       { to: '/recognitions', label: 'Send Recognitions' },
+      { to: '/my-recognitions', label: 'My Recognitions' },
+      { to: '/team-recognitions', label: 'Team Recognitions' },
       { to: '/my-dashboard', label: 'My Dashboard' },
       { to: '/team-dashboard', label: 'Team Dashboard' },
-        { to: '/my-recognitions', label: 'My Recognitions' },
-        { to: '/team-recognitions', label: 'Team Recognitions' },
     ];
   } else if (user.role === 'manager') {
     navLinks = [
-      { to: '/leaderboard', label: 'Leaderboard' },
-      { to: '/recognitions', label: 'Send Recognitions' },
       { to: '/my-dashboard', label: 'My Dashboard' },
-      { to: '/unit-dashboard', label: 'Unit Dashboard' },
-        { to: '/my-recognitions', label: 'My Recognitions' },
-        { to: '/unit-recognitions', label: 'Unit Recognitions' },
+      { to: '/recognitions', label: 'Send Recognitions' },
+      { to: '/my-recognitions', label: 'My Recognitions' },
+      { to: '/leaderboard', label: 'Leaderboard' },
+      { to: '/recognition-types', label: 'Recognition Types' },
+      { to: '/unit-recognitions', label: 'Unit Recognitions' },
+      { to: '/employees', label: 'Employees' },
     ];
   } else if (user.role === 'admin') {
     // Admin sees the generic Dashboard and all management pages
