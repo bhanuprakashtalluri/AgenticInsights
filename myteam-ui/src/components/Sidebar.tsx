@@ -30,12 +30,13 @@ const Sidebar: React.FC = () => {
     ];
   } else if (user.role === 'manager') {
     navLinks = [
-      { to: '/my-dashboard', label: 'My Dashboard' },
+        { to: '/leaderboard', label: 'Leaderboard' },
       { to: '/recognitions', label: 'Send Recognitions' },
       { to: '/my-recognitions', label: 'My Recognitions' },
-      { to: '/leaderboard', label: 'Leaderboard' },
-      { to: '/recognition-types', label: 'Recognition Types' },
-      { to: '/unit-recognitions', label: 'Unit Recognitions' },
+        { to: '/unit-recognitions', label: 'Unit Recognitions' },
+        { to: '/my-dashboard', label: 'My Dashboard' },
+        { to: '/unit-dashboard', label: 'Unit Dashboard' },
+        { to: '/recognition-types', label: 'Recognition Types' },
       { to: '/employees', label: 'Employees' },
     ];
   } else if (user.role === 'admin') {

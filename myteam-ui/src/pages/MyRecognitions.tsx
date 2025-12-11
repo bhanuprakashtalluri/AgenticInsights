@@ -67,6 +67,10 @@ const MyRecognitions: React.FC = () => {
   const [filterField, setFilterField] = React.useState<string | null>(null);
   const [filterValue, setFilterValue] = React.useState<string | null>(null);
   const filterDropdownRef = React.useRef<HTMLDivElement | null>(null);
+  // Pagination and search
+  const [page, setPage] = React.useState(0);
+  const [pageSize, setPageSize] = React.useState(10);
+  const [search, setSearch] = React.useState('');
 
   React.useEffect(() => {
     if (!user) return;
@@ -130,8 +134,25 @@ const MyRecognitions: React.FC = () => {
     }
   };
 
+  // Helpers
+  const norm = (v: any) => (typeof v === 'string' ? v.toLowerCase() : String(v ?? ''));
+  const matchesSearch = (rec: any) => {
+    if (!search.trim()) return true;
+    const q = search.trim().toLowerCase();
+    return [
+      rec.id,
+      rec.recognitionTypeName,
+      rec.category,
+      rec.level,
+      rec.senderName,
+      rec.recipientName,
+      rec.message,
+      rec.approvalStatus,
+    ].some(val => norm(val).includes(q));
+  };
+
   const getFilteredRecognitions = () => {
-    let filtered = myRecognitions;
+    let filtered = myRecognitions.filter(matchesSearch);
     if (filterField && filterValue) {
       filtered = filtered.filter(rec => (rec[filterField] || '-') === filterValue);
     }
@@ -139,7 +160,7 @@ const MyRecognitions: React.FC = () => {
   };
 
   const getSortedRecognitions = () => {
-    return [...getFilteredRecognitions()].sort((a, b) => {
+    const sorted = [...getFilteredRecognitions()].sort((a, b) => {
       let aVal = a[sortField];
       let bVal = b[sortField];
       if (sortField === 'sentAt') {
@@ -159,7 +180,21 @@ const MyRecognitions: React.FC = () => {
       if (aVal > bVal) return sortOrder === 'asc' ? 1 : -1;
       return 0;
     });
+    return sorted;
   };
+
+  const pagedData = React.useMemo(() => {
+    const data = getSortedRecognitions();
+    const start = page * pageSize;
+    return data.slice(start, start + pageSize);
+  }, [getSortedRecognitions, page, pageSize]);
+
+  const totalItems = React.useMemo(() => getSortedRecognitions().length, [getSortedRecognitions]);
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+
+  React.useEffect(() => {
+    if (page >= totalPages) setPage(Math.max(0, totalPages - 1));
+  }, [totalPages, page]);
 
   if (!user) {
     return <Navigate to="/recognitions" replace />;
@@ -172,7 +207,29 @@ const MyRecognitions: React.FC = () => {
       </div>
       <div style={{ flex: 1, padding: 32 }}>
         <div style={cardStyle}>
-          <h1 style={{ textAlign: 'center', marginBottom: 32 }}>My Recognitions</h1>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 8, marginBottom: 10 }}>
+            <h2 style={{ margin: 0 }}>My Recognitions</h2>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <input
+                type="text"
+                value={search}
+                onChange={e => { setSearch(e.target.value); setPage(0); }}
+                placeholder="Search recognitions..."
+                style={{ padding: '7px 12px', fontSize: '0.8rem', borderRadius: 6, border: '1px solid #ccc', width: 240 }}
+              />
+              <label style={{ fontSize: '0.8rem' }}>Page Size:</label>
+              <select value={pageSize} onChange={e => { setPageSize(parseInt(e.target.value, 10)); setPage(0); }} style={{ padding: 5, fontSize: '0.8rem' }}>
+                {[10,20,50,100].map(size => (
+                  <option key={size} value={size}>{size}</option>
+                ))}
+              </select>
+              <span style={{ marginLeft: 12, fontSize: '0.8rem' }}>Page <b>{page + 1}</b> / <b>{Math.max(1, totalPages)}</b></span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button onClick={() => setPage(p => Math.max(0, p-1))} disabled={page <= 0} style={{ padding: '6px 12px', fontSize: '0.8rem', background: '#eee', border: '1px solid #ccc', borderRadius: 6, cursor: page <= 0 ? 'not-allowed' : 'pointer' }}>Prev</button>
+                <button onClick={() => setPage(p => Math.min(totalPages-1, p+1))} disabled={page + 1 >= Math.max(1, totalPages)} style={{ padding: '6px 12px', fontSize: '0.8rem', background: '#eee', border: '1px solid #ccc', borderRadius: 6, cursor: page + 1 >= Math.max(1, totalPages) ? 'not-allowed' : 'pointer' }}>Next</button>
+              </div>
+            </div>
+          </div>
           <table style={tableStyle}>
             <thead>
               <tr>
@@ -216,10 +273,10 @@ const MyRecognitions: React.FC = () => {
               </tr>
             </thead>
             <tbody>
-              {getSortedRecognitions().length === 0 ? (
+              {pagedData.length === 0 ? (
                 <tr><td colSpan={tableColumns.length} style={tdStyle}>No recognitions found.</td></tr>
               ) : (
-                getSortedRecognitions().map((rec, i) => (
+                pagedData.map((rec, i) => (
                   <tr key={i}>
                     <td style={tdStyle}>{rec.id}</td>
                     <td style={tdStyle}>{rec.recognitionTypeName || '-'}</td>
