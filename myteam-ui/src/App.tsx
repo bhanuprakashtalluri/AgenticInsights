@@ -16,6 +16,7 @@ import TeamDashboard from './pages/TeamDashboard';
 import TeamRecognitions from './pages/TeamRecognitions';
 import UnitDashboard from './pages/UnitDashboard';
 import UnitRecognitions from './pages/UnitRecognitions';
+import ChatbotWidget from './components/ChatbotWidget';
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode; roles?: string[] }> = ({ children, roles }) => {
   const { user } = useAuth();
@@ -99,6 +100,8 @@ function App() {
   return (
     <AuthProvider>
       <AppRoutes />
+      {/* Render chatbot globally for authenticated users */}
+      <ChatbotWidget />
     </AuthProvider>
   );
 }

@@ -54,6 +54,9 @@ dependencies {
     // Jakarta Servlet API
     implementation 'jakarta.servlet:jakarta.servlet-api:6.0.0'
 
+    // Apache OpenNLP for NLP tokenization/parsing
+    implementation 'org.apache.opennlp:opennlp-tools:2.3.2'
+
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation platform('org.junit:junit-bom:5.10.0')
     testImplementation 'org.junit.jupiter:junit-jupiter'
@@ -79,3 +82,5 @@ flyway {
     locations = ['classpath:db/migration']
     cleanDisabled = false
 }
+
+// Note: Place NLP model file 'en-token.bin' under src/main/resources/

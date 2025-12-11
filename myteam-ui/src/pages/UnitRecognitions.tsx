@@ -196,6 +196,7 @@ const UnitRecognitions: React.FC = () => {
         <div style={cardStyle}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 8, marginBottom: 10 }}>
             <h2 style={{ margin: 0 }}>Unit Recognitions</h2>
+            {/* Tip: Use the Chatbot (bottom-right) to query filters like pending/approved or by sender/recipient */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <input
                 type="text"
