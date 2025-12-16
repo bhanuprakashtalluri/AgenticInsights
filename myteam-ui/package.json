@@ -10,12 +10,13 @@
     "ajv": "^6.12.6",
     "ajv-keywords": "^3.5.2",
     "axios": "^1.6.2",
+    "jest-worker": "26.6.2",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-router-dom": "^6.21.1",
     "react-scripts": "^5.0.1",
     "recharts": "^2.7.2",
-    "typescript": "^5.3.3"
+    "typescript": "4.9.5"
   },
   "devDependencies": {
     "@types/react": "^18.2.37",
@@ -26,7 +27,8 @@
     "start": "react-scripts start",
     "build": "react-scripts build",
     "test": "react-scripts test",
-    "eject": "react-scripts eject"
+    "eject": "react-scripts eject",
+    "preinstall": "node -e \"const v=process.versions.node.split('.') ; if (Number(v[0])!==18) { console.error('This project requires Node 18.x. Detected:', process.versions.node); process.exit(1); }\""
   },
   "browserslist": {
     "production": [
@@ -40,5 +42,8 @@
       "last 1 safari version"
     ]
   },
-  "proxy": "http://localhost:8080"
+  "proxy": "http://localhost:8080",
+  "engines": {
+    "node": ">=18 <19"
+  }
 }

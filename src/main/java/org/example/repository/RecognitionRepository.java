@@ -83,4 +83,10 @@ public interface RecognitionRepository extends JpaRepository<Recognition, Long> 
 
     @Query("SELECT r FROM Recognition r")
     List<Recognition> findAllRecognitions();
+
+    @Query("SELECT DISTINCT LOWER(r.category) FROM Recognition r WHERE r.category IS NOT NULL AND r.category <> ''")
+    List<String> findDistinctCategoriesLower();
+
+    @Query("SELECT DISTINCT LOWER(r.level) FROM Recognition r WHERE r.level IS NOT NULL AND r.level <> ''")
+    List<String> findDistinctLevelsLower();
 }

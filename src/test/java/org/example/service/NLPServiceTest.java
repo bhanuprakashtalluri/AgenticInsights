@@ -1,0 +1,47 @@
+package org.example.service;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+public class NLPServiceTest {
+
+    @Test
+    void parsesSenderSelfForIHaveSent() {
+        NLPService nlp = new NLPService();
+        Map<String, Object> res = nlp.parse("list all the recognitions i have sent");
+        assertEquals("show", res.get("intent"));
+        @SuppressWarnings("unchecked") Map<String, String> e = (Map<String, String>) res.get("entities");
+        assertNotNull(e);
+        assertEquals("true", e.get("senderSelf"));
+        assertFalse(e.containsKey("recipientName"), "should not infer recipientName for generic query");
+    }
+
+    @Test
+    void createAwardToNameWithShortCategory() {
+        NLPService nlp = new NLPService();
+        Map<String, Object> res = nlp.parse("send a gold award to david brown for innovation");
+        assertEquals("create", res.get("intent"));
+        @SuppressWarnings("unchecked") Map<String, String> e = (Map<String, String>) res.get("entities");
+        assertEquals("Gold", e.get("level"));
+        assertEquals("Award", e.get("type"));
+        assertEquals("David Brown", e.get("recipientName"));
+        assertEquals("Innovation", e.get("category"));
+        assertFalse(e.containsKey("message"));
+    }
+
+    @Test
+    void createAwardToNameWithMessageAndCategoryInPhrase() {
+        NLPService nlp = new NLPService();
+        Map<String, Object> res = nlp.parse("send a gold award to David Brown for doing a good job in the presentation");
+        assertEquals("create", res.get("intent"));
+        @SuppressWarnings("unchecked") Map<String, String> e = (Map<String, String>) res.get("entities");
+        assertEquals("Gold", e.get("level"));
+        assertEquals("Award", e.get("type"));
+        assertEquals("David Brown", e.get("recipientName"));
+        assertEquals("Good Job", e.get("category"));
+        assertTrue(e.get("message").toLowerCase().contains("doing a good job in the presentation"));
+    }
+}

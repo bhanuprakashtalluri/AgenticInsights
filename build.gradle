@@ -83,4 +83,6 @@ flyway {
     cleanDisabled = false
 }
 
-// Note: Place NLP model file 'en-token.bin' under src/main/resources/
+// Note: Place NLP model files under src/main/resources/
+// Required: en-token.bin (already present)
+// Optional: en-ner-person.bin (improves person name extraction via OpenNLP NameFinder)

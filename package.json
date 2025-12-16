@@ -8,5 +8,11 @@
   "devDependencies": {
     "@types/chart.js": "^2.9.41",
     "@types/react-chartjs-2": "^2.0.2"
+  },
+  "scripts": {
+    "start": "npm --prefix myteam-ui start",
+    "install:ui": "npm --prefix myteam-ui install",
+    "build:ui": "npm --prefix myteam-ui run build",
+    "test:ui": "npm --prefix myteam-ui test"
   }
 }

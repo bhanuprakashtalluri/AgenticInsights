@@ -11,6 +11,22 @@
             </PendingDiffInfo>
           </value>
         </entry>
+        <entry key="$PROJECT_DIR$/myteam-ui/.npmrc">
+          <value>
+            <PendingDiffInfo>
+              <option name="filePath" value="$PROJECT_DIR$/myteam-ui/.npmrc" />
+              <option name="updatedContent" value="engine-strict=true&#10;" />
+            </PendingDiffInfo>
+          </value>
+        </entry>
+        <entry key="$PROJECT_DIR$/myteam-ui/.nvmrc">
+          <value>
+            <PendingDiffInfo>
+              <option name="filePath" value="$PROJECT_DIR$/myteam-ui/.nvmrc" />
+              <option name="updatedContent" value="18.20.4" />
+            </PendingDiffInfo>
+          </value>
+        </entry>
         <entry key="$PROJECT_DIR$/myteam-ui/src/pages/RecognitionsPage.tsx">
           <value>
             <PendingDiffInfo>
