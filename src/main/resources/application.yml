@@ -24,6 +24,9 @@ spring:
   graphql:
     schema:
       locations: classpath:graphql/
+  ai:
+    openai:
+      api-key: ${OPENAI_API_KEY:}
 
 logging:
   level:
@@ -46,9 +49,13 @@ management:
 
 springai:
   groq:
-    api-key: ${api_key}
+    api-key: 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
     base-url: https://api.groq.com/openai/v1
     model: openai/gpt-oss-20b
+  recognition:
+    enabled: true
+    followup-temperature: 0.2
+    max-retries: 2
   embeddings:
     provider: pinecone
     api-key: ${pinecone_key}

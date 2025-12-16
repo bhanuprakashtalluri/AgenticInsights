@@ -24,6 +24,7 @@ defaultTasks 'clean', 'build'
 
 repositories {
     mavenCentral()
+    maven { url 'https://repo.spring.io/milestone' }
 }
 
 dependencies {
@@ -56,6 +57,9 @@ dependencies {
 
     // Apache OpenNLP for NLP tokenization/parsing
     implementation 'org.apache.opennlp:opennlp-tools:2.3.2'
+
+    // Spring AI core starter (configure Groq via properties)
+    implementation 'org.springframework.ai:spring-ai-spring-boot-starter:1.0.0-M6'
 
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation platform('org.junit:junit-bom:5.10.0')
