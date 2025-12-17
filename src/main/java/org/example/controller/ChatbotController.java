@@ -176,6 +176,13 @@ public class ChatbotController {
         switch (intent) {
             case "show":
             case "search":
+                // LLM-assisted parsing for object/filters
+                try {
+                    Map<String, String> llm = llmService.extractQueryEntities(e.getOrDefault("rawText", ""), e);
+                    if (llm != null && !llm.isEmpty()) {
+                        e.putAll(llm);
+                    }
+                } catch (Exception ignore) { }
                 // Decide whether to show employees or recognitions; enrich filters from raw text for robustness
                 if ("employees".equalsIgnoreCase(e.get("object")) || Optional.ofNullable(e.get("rawText")).orElse("").toLowerCase(java.util.Locale.ROOT).matches(".*\\b(employees|team\\s*lead|teamlead|manager|managers)\\b.*")) {
                     if (!"employees".equalsIgnoreCase(e.get("object"))) e.put("object", "employees");
@@ -329,8 +336,24 @@ public class ChatbotController {
         if ("true".equalsIgnoreCase(e.get("everyone"))) {
             sb.append(" (everyone)");
         }
-        sb.append(". Results will include full details.");
         List<Map<String, Object>> items = listEmployeesAsItems(auth, e);
+        // Fallback: if items empty, relax filters progressively
+        if (items.isEmpty()) {
+            boolean relaxed = false;
+            Map<String,String> relaxedE = new HashMap<>(e);
+            if (relaxedE.remove("roleFilter") != null) {
+                items = listEmployeesAsItems(auth, relaxedE);
+                relaxed = !items.isEmpty();
+            }
+            if (!relaxed && (relaxedE.containsKey("managerName") || "true".equalsIgnoreCase(relaxedE.get("managerSelf")))) {
+                relaxedE.remove("managerName");
+                relaxedE.remove("managerSelf");
+                items = listEmployeesAsItems(auth, relaxedE);
+                relaxed = !items.isEmpty();
+            }
+            if (relaxed) sb.append(" (fallback)");
+        }
+        sb.append(". Results will include full details.");
         return new ChatResponse(sb.toString(), items, e);
     }
 
@@ -338,6 +361,7 @@ public class ChatbotController {
         if (authentication == null) return List.of();
         String userRole = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
         String userEmail = authentication.getName();
+        org.example.model.Employee actor = employeeRepository.findByEmail(userEmail).orElse(null);
         java.util.List<org.example.model.Employee> employees;
         if (userRole.equals("ROLE_EMPLOYEE")) {
             employees = employeeRepository.findByEmail(userEmail).map(java.util.List::of).orElse(java.util.List.of());
@@ -350,29 +374,39 @@ public class ChatbotController {
         } else {
             employees = employeeRepository.findAll(org.springframework.data.domain.Pageable.unpaged()).getContent();
         }
-        // managerSelf filter: restrict to employees reporting to the current user
-        if ("true".equalsIgnoreCase(e.get("managerSelf"))) {
-            Long myId = employeeRepository.findByEmail(userEmail).map(org.example.model.Employee::getId).orElse(-1L);
+        // Hierarchical defaults for 'under me'
+        if ("true".equalsIgnoreCase(e.get("managerSelf")) && actor != null) {
+            final Long myId = actor.getId();
+            // Default roleFilter based on requester role
+            if (!e.containsKey("roleFilter")) {
+                if (userRole.equals("ROLE_MANAGER")) e.put("roleFilter", "teamlead");
+                else if (userRole.equals("ROLE_TEAMLEAD")) e.put("roleFilter", "employee");
+            }
             employees = employees.stream().filter(emp -> myId.equals(emp.getManagerId())).toList();
         }
-        // If a managerName filter is provided (e.g., "under David Brown"), narrow to that manager's team
+        // If a managerName filter is provided (e.g., "under David Brown"), narrow by hierarchy
         String managerName = e.get("managerName");
         if (managerName != null && !managerName.isBlank()) {
             var candidates = employeeRepository
                 .findByFirstNameContainingIgnoreCaseOrLastNameContainingIgnoreCase(managerName, managerName, org.springframework.data.domain.Pageable.unpaged())
                 .getContent();
-            Long managerId = null;
+            org.example.model.Employee targetManager = null;
             if (!candidates.isEmpty()) {
-                // Prefer exact full-name match
                 String mnLc = managerName.toLowerCase(java.util.Locale.ROOT).trim();
                 for (var c : candidates) {
                     String full = (c.getFirstName() + " " + c.getLastName()).toLowerCase(java.util.Locale.ROOT).trim();
-                    if (full.equals(mnLc)) { managerId = c.getId(); break; }
+                    if (full.equals(mnLc)) { targetManager = c; break; }
                 }
-                if (managerId == null) managerId = candidates.get(0).getId();
+                if (targetManager == null) targetManager = candidates.get(0);
             }
-            if (managerId != null) {
-                final Long mgrId = managerId; // make effectively final for lambda
+            if (targetManager != null) {
+                final Long mgrId = targetManager.getId();
+                // Default roleFilter based on target's role
+                if (!e.containsKey("roleFilter")) {
+                    String tr = String.valueOf(targetManager.getRole()).toLowerCase(java.util.Locale.ROOT);
+                    if (tr.contains("manager")) e.put("roleFilter", "teamlead");
+                    else if (tr.contains("teamlead")) e.put("roleFilter", "employee");
+                }
                 employees = employees.stream().filter(emp -> mgrId.equals(emp.getManagerId())).toList();
             } else {
                 employees = java.util.List.of();
@@ -383,6 +417,12 @@ public class ChatbotController {
         if (roleFilter != null && !roleFilter.isBlank()) {
             String rf = roleFilter.toLowerCase(java.util.Locale.ROOT);
             employees = employees.stream().filter(emp -> rf.equals(String.valueOf(emp.getRole()).toLowerCase(java.util.Locale.ROOT))).toList();
+            // Special case: teamlead asking for "teamleads under me" should include self if they are a teamleads
+            if (employees.isEmpty() && "true".equalsIgnoreCase(e.get("managerSelf")) && rf.equals("teamlead") && userRole.equals("ROLE_TEAMLEAD") && actor != null) {
+                java.util.List<org.example.model.Employee> withSelf = new java.util.ArrayList<>(employees);
+                withSelf.add(actor);
+                employees = withSelf;
+            }
         }
         List<Map<String, Object>> items = new ArrayList<>();
         for (org.example.model.Employee emp : employees) {

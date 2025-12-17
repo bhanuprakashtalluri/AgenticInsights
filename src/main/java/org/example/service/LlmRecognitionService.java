@@ -90,6 +90,34 @@ public class LlmRecognitionService {
         return new LlmExtractionResult(merged, missingFields, complete, followup);
     }
 
+    /**
+     * Extracts high-level query intent/object and filters from free text using a lightweight LLM prompt
+     * with NLP fallback. Returns a flat map of entities (object, action, status, managerName, managerSelf,
+     * roleFilter, everyone, scope, senderSelf, recipientSelf, senderEmail, recipientEmail, senderName, recipientName, id, rawText).
+     */
+    public Map<String, String> extractQueryEntities(String userInput, Map<String, String> knownEntities) {
+        Map<String, Object> nlpParsed = nlpService.parse(userInput);
+        @SuppressWarnings("unchecked") Map<String, String> nlpEntities = (Map<String, String>) nlpParsed.getOrDefault("entities", Map.of());
+        Map<String, String> merged = new HashMap<>();
+        if (knownEntities != null) merged.putAll(knownEntities);
+        merged.putAll(nlpEntities);
+        merged.putIfAbsent("rawText", userInput);
+
+        String prompt = buildQueryPrompt(userInput, merged);
+        String raw = callGroqDirect(prompt);
+        if (raw == null || raw.isBlank()) {
+            return merged; // fallback to NLP output only
+        }
+        // Reuse the structured response parser; we only care about the 'fields' object
+        ExtractionPayload payload = parseStructuredResponse(raw);
+        if (payload.fields() != null && !payload.fields().isEmpty()) {
+            merged.putAll(payload.fields());
+        }
+        // Normalize common booleans/text
+        normalizeQueryEntities(merged);
+        return merged;
+    }
+
     private void applyHeuristics(String text, Map<String, String> e) {
         if (text == null) return;
         String lower = text.toLowerCase(Locale.ROOT);
@@ -326,6 +354,59 @@ public class LlmRecognitionService {
     private String buildFollowupPrompt(List<String> missingFields) {
         return "I still need the following information to create the recognition: " +
                 String.join(", ", missingFields) + ". Please provide them together.";
+    }
+
+    private void normalizeQueryEntities(Map<String, String> e) {
+        if (e == null) return;
+        // normalize booleans
+        for (String k : List.of("everyone", "managerSelf", "senderSelf", "recipientSelf")) {
+            if (e.containsKey(k)) {
+                String v = e.get(k);
+                if (v != null) {
+                    String lv = v.trim().toLowerCase(Locale.ROOT);
+                    if (lv.equals("true") || lv.equals("yes")) e.put(k, "true");
+                    else if (lv.equals("false") || lv.equals("no")) e.put(k, "false");
+                }
+            }
+        }
+        // role aliases
+        if (e.containsKey("roleFilter")) {
+            String rf = e.get("roleFilter");
+            if (rf != null) {
+                String l = rf.toLowerCase(Locale.ROOT).replaceAll("\\s+", "");
+                if (l.startsWith("teamlead")) e.put("roleFilter", "teamlead");
+                else if (l.startsWith("manager")) e.put("roleFilter", "manager");
+            }
+        }
+        // scope aliases
+        if (e.containsKey("scope")) {
+            String s = e.get("scope");
+            if (s != null) {
+                String l = s.toLowerCase(Locale.ROOT);
+                if (l.contains("team")) e.put("scope", "TEAM");
+                else if (l.contains("unit")) e.put("scope", "UNIT");
+            }
+        }
+        // object normalization
+        if (e.containsKey("object")) {
+            String o = e.get("object");
+            if (o != null) {
+                String l = o.toLowerCase(Locale.ROOT);
+                if (l.contains("employee")) e.put("object", "employees");
+                else if (l.contains("recognition") || l.contains("award") || l.contains("ecard")) e.put("object", "recognitions");
+            }
+        }
+    }
+
+    private String buildQueryPrompt(String userInput, Map<String, String> merged) {
+        return "You are a helpful assistant that extracts intent, object, and filters for search/list/approval tasks in an employee recognition system.\n" +
+                "Return ONLY strict JSON with this shape:\n" +
+                "{\n  \"fields\": {\n    \"intent\": \"show|search|approve|reject|create|update|delete\",\n    \"object\": \"employees|recognitions\",\n    \"status\": \"PENDING|APPROVED|REJECTED\",\n    \"everyone\": \"true|false\",\n    \"managerName\": \"Full Name\",\n    \"managerSelf\": \"true|false\",\n    \"roleFilter\": \"teamlead|manager\",\n    \"scope\": \"TEAM|UNIT\",\n    \"senderSelf\": \"true|false\",\n    \"recipientSelf\": \"true|false\",\n    \"senderEmail\": \"string\",\n    \"recipientEmail\": \"string\",\n    \"senderName\": \"string\",\n    \"recipientName\": \"string\",\n    \"id\": \"numeric id if present\"\n  },\n  \"missing\": [],\n  \"followup_prompt\": null\n}\n" +
+                "Guidance: infer object 'employees' when user mentions employees/team leads/managers.\n" +
+                "Infer manager filter from phrases like 'under <name>' or 'under me'.\n" +
+                "Infer roleFilter from 'teamleads' or 'managers'.\n" +
+                "Known fields (seeded): " + merged + "\n" +
+                "User request: " + userInput;
     }
 
     private record ExtractionPayload(Map<String, String> fields, List<String> missing, String followupPrompt) {}
