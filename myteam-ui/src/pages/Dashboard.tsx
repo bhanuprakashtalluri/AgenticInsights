@@ -45,6 +45,30 @@ const Dashboard: React.FC<{ context?: 'self' | 'team' | 'unit' }> = ({ context }
 
   const norm = (v: any) => (typeof v === 'string' ? v.trim().toLowerCase() : v ?? '');
 
+  // Helper to robustly parse sentAt which may be ISO string, epoch seconds, or epoch ms
+  const parseSentAt = (v: any): Date | null => {
+    if (v === null || v === undefined) return null;
+    try {
+      if (typeof v === 'number') {
+        // If it's big, assume ms; otherwise seconds
+        return new Date(v > 1e12 ? v : v * 1000);
+      }
+      if (typeof v === 'string') {
+        const n = Number(v);
+        if (!Number.isNaN(n)) {
+          return new Date(n > 1e12 ? n : n * 1000);
+        }
+        const d = new Date(v);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      // If backend provided an object like {epochSecond:..., nano:...} (rare), try Date.parse on toString
+      const d = new Date(String(v));
+      return isNaN(d.getTime()) ? null : d;
+    } catch {
+      return null;
+    }
+  };
+
   // Derive scope names based on user and context
   useEffect(() => {
     if (!user) return;
@@ -148,9 +172,9 @@ const Dashboard: React.FC<{ context?: 'self' | 'team' | 'unit' }> = ({ context }
       // Aggregate by month for graph (last 12 months only)
       const monthMap: { [key: string]: { recognitions: number; points: number; roles: Record<string, number> } } = {};
       filtered.forEach((rec: any) => {
-        if (!rec.sentAt) return;
-        const date = new Date(rec.sentAt * 1000);
-        const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+        const d = parseSentAt(rec.sentAt);
+        if (!d) return;
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
         if (!monthMap[key]) monthMap[key] = { recognitions: 0, points: 0, roles: {} };
         monthMap[key].recognitions += 1;
         monthMap[key].points += rec.awardPoints || 0;
@@ -196,8 +220,8 @@ const Dashboard: React.FC<{ context?: 'self' | 'team' | 'unit' }> = ({ context }
     // Apply selectedMonth filter by sentAt month
     if (selectedMonth) {
       rows = rows.filter(r => {
-        if (!r.sentAt) return false;
-        const d = new Date(r.sentAt * 1000);
+        const d = parseSentAt(r.sentAt);
+        if (!d) return false;
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
         return key === selectedMonth;
       });
@@ -448,10 +472,10 @@ const Dashboard: React.FC<{ context?: 'self' | 'team' | 'unit' }> = ({ context }
                const message = row.message || '-';
                const points = row.awardPoints != null ? row.awardPoints : '-';
                let dateStr = '-';
-               if (row.sentAt) {
+               const d = parseSentAt(row.sentAt);
+               if (d) {
                  try {
-                   const date = new Date(row.sentAt * 1000);
-                   dateStr = `${String(date.getDate()).padStart(2, '0')}/${String(date.getMonth() + 1).padStart(2, '0')}/${date.getFullYear()}`;
+                   dateStr = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
                  } catch {
                    dateStr = '-';
                  }
