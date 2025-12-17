@@ -32,10 +32,46 @@ public class RecognitionQueryService {
         Page<Recognition> page = recognitionRepository.findAllWithRelations(PageRequest.of(0, 10000));
         List<Recognition> all = page.getContent();
 
-        // Role-based filtering
+        // Scope override provided by NLP (e.g., TEAM or UNIT); if absent, fallback to role-based default
+        String scope = e != null ? e.get("scope") : null;
+
+        // Role-/scope-based filtering
         List<Recognition> scoped = all.stream().filter(r -> {
-            if (role == null) return false;
-            switch (role.toLowerCase(Locale.ROOT)) {
+            if (me == null || role == null) return false;
+            String roleLc = role.toLowerCase(Locale.ROOT);
+            // If explicit scope requested, honor it first
+            if (scope != null) {
+                String sc = scope.toUpperCase(Locale.ROOT);
+                if ("TEAM".equals(sc)) {
+                    // TEAM scope:
+                    // - For manager/teamlead: recognitions where sender/recipient is a direct report (managerId == me.id)
+                    // - For employee: recognitions where sender/recipient has the same managerId as me (i.e., my peers and me)
+                    Long myId = me.getId();
+                    Long myMgrId = me.getManagerId();
+                    Employee s = r.getSender();
+                    Employee rc = r.getRecipient();
+                    if ("manager".equals(roleLc) || "teamlead".equals(roleLc)) {
+                        return (s != null && Objects.equals(s.getManagerId(), myId)) || (rc != null && Objects.equals(rc.getManagerId(), myId));
+                    } else if ("employee".equals(roleLc)) {
+                        if (myMgrId == null) return false;
+                        return (s != null && Objects.equals(s.getManagerId(), myMgrId)) || (rc != null && Objects.equals(rc.getManagerId(), myMgrId));
+                    } else if ("admin".equals(roleLc)) {
+                        // Admin + TEAM scope is ambiguous without a reference manager; fallback to all
+                        return true;
+                    }
+                    return false;
+                } else if ("UNIT".equals(sc)) {
+                    // UNIT scope: recognitions where either side is in my unit
+                    Long unitId = me.getUnitId();
+                    Employee s = r.getSender();
+                    Employee rc = r.getRecipient();
+                    return (s != null && Objects.equals(s.getUnitId(), unitId)) || (rc != null && Objects.equals(rc.getUnitId(), unitId));
+                }
+                // Unknown scope -> ignore and fallback to role-based
+            }
+
+            // No explicit scope -> existing role-based defaults
+            switch (roleLc) {
                 case "employee":
                     return Objects.equals(r.getSenderId(), me.getId()) || Objects.equals(r.getRecipientId(), me.getId());
                 case "teamlead":
@@ -45,7 +81,7 @@ public class RecognitionQueryService {
                     Long myId = me.getId();
                     return (sender != null && Objects.equals(sender.getManagerId(), myId)) || (recipient != null && Objects.equals(recipient.getManagerId(), myId));
                 case "manager":
-                    // Manager: only unit recognitions
+                    // Manager: only unit recognitions by default
                     Long unitId = me.getUnitId();
                     Employee s = r.getSender();
                     Employee rc = r.getRecipient();

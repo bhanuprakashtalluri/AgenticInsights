@@ -3,7 +3,10 @@ package org.example.controller;
 import org.example.service.ChatHistoryService;
 import org.example.service.CreateRecognitionService;
 import org.example.service.NLPService;
+import org.example.service.RecognitionApprovalService;
 import org.example.service.RecognitionQueryService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -15,66 +18,113 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/chatbot")
 public class ChatbotController {
+    private static final Logger log = LoggerFactory.getLogger(ChatbotController.class);
+
     private final NLPService nlp;
     private final ChatHistoryService history;
     private final RecognitionQueryService queryService;
     private final CreateRecognitionService createService;
     private final org.example.service.LlmRecognitionService llmService;
+    private final RecognitionApprovalService approvalService;
 
-    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService, org.example.service.LlmRecognitionService llmService) {
-        this.nlp = nlp; this.history = history; this.queryService = queryService; this.createService = createService; this.llmService = llmService;
+    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService, org.example.service.LlmRecognitionService llmService, RecognitionApprovalService approvalService) {
+        this.nlp = nlp; this.history = history; this.queryService = queryService; this.createService = createService; this.llmService = llmService; this.approvalService = approvalService;
     }
 
     public record ChatRequest(String message) {}
     public record ChatResponse(String reply, List<Map<String, Object>> items, Map<String, String> filters) {}
 
+    @GetMapping("/history")
+    public ResponseEntity<List<ChatHistoryService.Message>> history(Authentication auth) {
+        String userEmail = (auth != null ? auth.getName() : "anonymous");
+        return ResponseEntity.ok(history.history(userEmail));
+    }
+
     @PostMapping("/message")
     public ResponseEntity<ChatResponse> message(@RequestBody ChatRequest req, Authentication auth) {
-        String userEmail = (auth != null ? auth.getName() : "anonymous");
-        history.append(userEmail, "user", req.message());
+        try {
+            String userEmail = (auth != null ? auth.getName() : "anonymous");
+            history.append(userEmail, "user", req.message());
 
-        // NLP parse the initial message to extract all possible entities
-        Map<String, Object> parsed = nlp.parse(req.message());
-        String intent = (String) parsed.getOrDefault("intent", "help");
-        @SuppressWarnings("unchecked") Map<String, String> initialEntities = (Map<String, String>) parsed.getOrDefault("entities", Map.of());
+            Map<String, Object> parsed = nlp.parse(req.message());
+            String intent = (String) parsed.getOrDefault("intent", "help");
+            @SuppressWarnings("unchecked") Map<String, String> initialEntities = (Map<String, String>) parsed.getOrDefault("entities", Map.of());
+            initialEntities.putIfAbsent("rawText", req.message());
+            if (initialEntities.containsKey("recipient") && !initialEntities.containsKey("recipientName")) {
+                initialEntities.put("recipientName", initialEntities.get("recipient"));
+            }
 
-        // Handle pending multi-turn create
-        ChatHistoryService.PendingCreate pending = history.getPendingCreate(userEmail);
-        if (pending != null) {
-            org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(req.message(), pending.entities, null);
-            pending.entities.clear();
-            pending.entities.putAll(result.fields);
-            if (result.complete) {
+            ChatHistoryService.PendingCreate pending = history.getPendingCreate(userEmail);
+
+            // If user explicitly issues approve/reject while a create is pending, cancel the pending flow and handle approval.
+            if (pending != null && ("approve".equalsIgnoreCase(intent) || "reject".equalsIgnoreCase(intent))) {
                 history.setPendingCreate(userEmail, null);
-                String reply = createService.create(result.fields, auth);
-                history.append(userEmail, "bot", reply);
-                return ResponseEntity.ok(new ChatResponse(reply, List.of(), result.fields));
+                ChatResponse resp = handleIntent(intent, initialEntities, auth, userEmail);
+                history.append(userEmail, "bot", resp.reply());
+                return ResponseEntity.ok(resp);
             }
-            pending.awaiting = String.join(",", result.missing);
-            history.setPendingCreate(userEmail, pending);
-            history.append(userEmail, "bot", result.followupPrompt);
-            return ResponseEntity.ok(new ChatResponse(result.followupPrompt, List.of(), result.fields));
-        }
 
-        if ("create".equals(intent)) {
-            Map<String, String> entities = new HashMap<>(initialEntities);
-            org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(req.message(), entities, null);
-            if (result.complete) {
-                String reply = createService.create(result.fields, auth);
-                history.append(userEmail, "bot", reply);
-                return ResponseEntity.ok(new ChatResponse(reply, List.of(), result.fields));
+            if (pending != null) {
+                try {
+                    org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(req.message(), pending.entities, null);
+                    // normalize recipient
+                    if (result.fields.containsKey("recipient") && !result.fields.containsKey("recipientName")) {
+                        result.fields.put("recipientName", result.fields.get("recipient"));
+                    }
+                    result.fields.putIfAbsent("rawText", req.message());
+                    pending.entities.clear();
+                    pending.entities.putAll(result.fields);
+                    if (result.complete) {
+                        history.setPendingCreate(userEmail, null);
+                        String reply = createService.create(result.fields, auth);
+                        history.append(userEmail, "bot", reply);
+                        return ResponseEntity.ok(new ChatResponse(reply, List.of(), result.fields));
+                    }
+                    pending.awaiting = String.join(",", result.missing);
+                    history.setPendingCreate(userEmail, pending);
+                    history.append(userEmail, "bot", result.followupPrompt);
+                    return ResponseEntity.ok(new ChatResponse(result.followupPrompt, List.of(), result.fields));
+                } catch (Exception ex) {
+                    String msg = "I had trouble contacting the AI service. Please try again in a moment.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), pending.entities));
+                }
             }
-            ChatHistoryService.PendingCreate pc = new ChatHistoryService.PendingCreate();
-            pc.entities.putAll(result.fields);
-            pc.awaiting = String.join(",", result.missing);
-            history.setPendingCreate(userEmail, pc);
-            history.append(userEmail, "bot", result.followupPrompt);
-            return ResponseEntity.ok(new ChatResponse(result.followupPrompt, List.of(), result.fields));
-        }
 
-        ChatResponse resp = handleIntent(intent, initialEntities, auth, userEmail);
-        history.append(userEmail, "bot", resp.reply());
-        return ResponseEntity.ok(resp);
+            if ("create".equals(intent)) {
+                Map<String, String> entities = new HashMap<>(initialEntities);
+                try {
+                    org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(req.message(), entities, null);
+                    if (result.fields.containsKey("recipient") && !result.fields.containsKey("recipientName")) {
+                        result.fields.put("recipientName", result.fields.get("recipient"));
+                    }
+                    result.fields.putIfAbsent("rawText", req.message());
+                    if (result.complete) {
+                        String reply = createService.create(result.fields, auth);
+                        history.append(userEmail, "bot", reply);
+                        return ResponseEntity.ok(new ChatResponse(reply, List.of(), result.fields));
+                    }
+                    ChatHistoryService.PendingCreate pc = new ChatHistoryService.PendingCreate();
+                    pc.entities.putAll(result.fields);
+                    pc.awaiting = String.join(",", result.missing);
+                    history.setPendingCreate(userEmail, pc);
+                    history.append(userEmail, "bot", result.followupPrompt);
+                    return ResponseEntity.ok(new ChatResponse(result.followupPrompt, List.of(), result.fields));
+                } catch (Exception ex) {
+                    String msg = "I had trouble contacting the AI service. Please try again in a moment.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+            }
+
+            ChatResponse resp = handleIntent(intent, initialEntities, auth, userEmail);
+            history.append(userEmail, "bot", resp.reply());
+            return ResponseEntity.ok(resp);
+        } catch (Exception e) {
+            log.warn("/api/chatbot/message failed: {}", e.getMessage());
+            // Ensure we always return 200 with a friendly message so the UI doesn't fall back to a generic error
+            return ResponseEntity.ok(new ChatResponse("Sorry, I couldn't process that right now. Please try again.", List.of(), Map.of()));
+        }
     }
 
     private ChatResponse handleIntent(String intent, Map<String, String> e, Authentication auth, String userEmail) {
@@ -129,7 +179,10 @@ public class ChatbotController {
             ordered.add("level");
         }
         ordered.add("category");
-        ordered.add("points");
+        // Points are derived for awards
+        if (!t.equals("award")) {
+            ordered.add("points");
+        }
         ordered.add("recipient");
         return ordered;
     }
@@ -171,6 +224,12 @@ public class ChatbotController {
     private ChatResponse buildShowReply(Map<String, String> e) {
         StringBuilder sb = new StringBuilder("Showing recognitions");
         if (e.containsKey("status")) sb.append(" with status ").append(e.get("status"));
+        // Include human-friendly scope description
+        String scope = e.get("scope");
+        if (scope != null) {
+            if ("TEAM".equalsIgnoreCase(scope)) sb.append(" of your team");
+            else if ("UNIT".equalsIgnoreCase(scope)) sb.append(" of your unit");
+        }
         if ("true".equals(e.get("senderSelf"))) sb.append(" from you");
         if ("true".equals(e.get("recipientSelf"))) sb.append(" for you");
         if (e.containsKey("senderEmail")) sb.append(" from ").append(e.get("senderEmail"));
@@ -183,45 +242,37 @@ public class ChatbotController {
     }
 
     private String approveReply(Map<String, String> e, Authentication auth) {
+        if (!e.containsKey("id")) {
+            // fallback: any number in rawText
+            String raw = e.getOrDefault("rawText", "");
+            Matcher m = Pattern.compile("\\b(\\d{1,10})\\b").matcher(raw);
+            if (m.find()) e.put("id", m.group(1));
+        }
         if (!e.containsKey("id")) return "Please specify recognition id to approve, e.g., 'Approve recognition 123'.";
-        String id = e.get("id");
-        String msg = e.getOrDefault("message", "");
-        return "Attempting approval of recognition " + id + (msg.isEmpty()?"":" with message: " + msg);
+        try {
+            Long id = Long.parseLong(e.get("id"));
+            String result = approvalService.approveById(id);
+            return result;
+        } catch (NumberFormatException ex) {
+            return "The provided id is not a valid number.";
+        }
     }
 
     private String rejectReply(Map<String, String> e, Authentication auth) {
+        if (!e.containsKey("id")) {
+            String raw = e.getOrDefault("rawText", "");
+            Matcher m = Pattern.compile("\\b(\\d{1,10})\\b").matcher(raw);
+            if (m.find()) e.put("id", m.group(1));
+        }
         if (!e.containsKey("id")) return "Please specify recognition id to reject, e.g., 'Reject recognition 123'.";
-        String id = e.get("id");
-        String msg = e.getOrDefault("message", "");
-        return "Attempting rejection of recognition " + id + (msg.isEmpty()?"":" with message: " + msg);
-    }
-
-    private void maybePopulateMessage(Map<String, String> entities, Map<String, String> parsedEntities, String rawText) {
-        if (entities.containsKey("message") && entities.get("message") != null && !entities.get("message").trim().isEmpty()) {
-            return;
+        String reason = e.getOrDefault("message", "").trim();
+        if (reason.isEmpty()) reason = "Rejected via chatbot";
+        try {
+            Long id = Long.parseLong(e.get("id"));
+            String result = approvalService.rejectById(id, reason);
+            return result;
+        } catch (NumberFormatException ex) {
+            return "The provided id is not a valid number.";
         }
-        if (parsedEntities != null) {
-            String parsedMsg = parsedEntities.get("message");
-            if (parsedMsg != null && !parsedMsg.trim().isEmpty()) {
-                entities.put("message", parsedMsg.trim());
-                return;
-            }
-        }
-        String extracted = extractMessageFromText(rawText);
-        if (extracted != null && !extracted.isEmpty()) {
-            entities.put("message", extracted);
-        }
-    }
-
-    private String extractMessageFromText(String text) {
-        if (text == null) return null;
-        Pattern pattern = Pattern.compile("(?i)(?:with message|message|msg|saying|say)\\s*[:=]?\\s*(\u201C[^\u201D]+\u201D|\"[^\"]+\"|[^\"]+)$");
-        Matcher matcher = pattern.matcher(text.trim());
-        if (!matcher.find()) {
-            return null;
-        }
-        String candidate = matcher.group(1).trim();
-        candidate = candidate.replaceAll("^[\"\u201C\u201D\']+|[\"\u201C\u201D\']+$", "").trim();
-        return candidate;
     }
 }

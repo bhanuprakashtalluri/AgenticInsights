@@ -95,9 +95,16 @@ public class NLPService {
         int rejectScore = scoreIntent(tset, List.of("reject","decline","deny"));
         if (q.matches(".*\\b(\\d+)\\b.*")) rejectScore += 1; // id present
         scores.put("reject", rejectScore);
-        // Choose the intent with highest score; tie-breaker priority: create > show > search > approve > reject > help
-        String intent = scores.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse("help");
-        if (scores.getOrDefault(intent,0) == 0) intent = "help";
+
+        // Strong precedence: explicit approve/reject keywords set the intent
+        String intent;
+        if (tset.contains("approve")) intent = "approve";
+        else if (tset.contains("reject")) intent = "reject";
+        else {
+            // Choose intent with highest score; tie-breaker priority: create > show > search > approve > reject > help
+            intent = scores.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse("help");
+            if (scores.getOrDefault(intent,0) == 0) intent = "help";
+        }
 
         Map<String, String> entities = new HashMap<>();
 
@@ -175,12 +182,35 @@ public class NLPService {
             entities.put("recipientName", titleCase(fnf.group(1).trim()));
         }
 
-        // Recognition id
-        Pattern idPattern = Pattern.compile("(id\\s*(\\\\d+))|(recognition\\s*(\\\\d+))");
+        // Recognition id: support 'id 123', 'recognition 123' and bare number for approve/reject intents
+        Pattern idPattern = Pattern.compile("(?i)\\b(?:id\\s*|recognition\\s*)(\\d+)\\b");
         Matcher idm = idPattern.matcher(q);
         if (idm.find()) {
-            String id = Optional.ofNullable(idm.group(2)).orElse(idm.group(4));
+            String id = idm.group(1);
             if (id != null) entities.put("id", id);
+        }
+        if (("approve".equals(intent) || "reject".equals(intent)) && !entities.containsKey("id")) {
+            Matcher num = Pattern.compile("\\b(\\d{1,10})\\b").matcher(q);
+            if (num.find()) entities.put("id", num.group(1));
+        }
+
+        // If intent is approve/reject, attempt to extract a free-form reason introduced by common cue phrases.
+        if (("approve".equals(intent) || "reject".equals(intent)) && !entities.containsKey("message")) {
+            // Use original-cased text for the captured reason, but case-insensitive matching for cue phrases.
+            Pattern reasonPattern = Pattern.compile("\\b(?:due to|because of|because|reason:?|reason is)\\s+(.+)$", Pattern.CASE_INSENSITIVE);
+            Matcher rmatch = reasonPattern.matcher(text);
+            if (rmatch.find()) {
+                String reason = rmatch.group(1);
+                if (reason != null) {
+                    // Trim trailing UI timestamps or markers (e.g., "17/12/2025, 11:38:04" or trailing ";;;" annotations).
+                    reason = reason.replaceAll("\\s*(?:\\d{1,2}/\\d{1,2}/\\d{4}.*)$", "");
+                    reason = reason.replaceAll("\\s*;+.*$", "");
+                    reason = reason.trim();
+                    if (!reason.isBlank()) {
+                        entities.put("message", reason);
+                    }
+                }
+            }
         }
 
         // Message in quotes
@@ -203,7 +233,8 @@ public class NLPService {
 
         // If create intent and pattern 'to <name> for <phrase>' is present, attempt to derive both category and message
         if ("create".equals(intent)) {
-            Pattern toFor = Pattern.compile("\\bto\\s+[a-zA-Z\\s]+?\\s+for\\s+([a-z0-9 ,.!?\'-]+)$");
+            // Fix: place '-' at the end of the character class so it is treated literally
+            Pattern toFor = Pattern.compile("\\bto\\s+[a-zA-Z\\s]+?\\s+for\\s+([a-z0-9 ,.!?' -]+)$");
             Matcher tmm = toFor.matcher(q);
             if (tmm.find()) {
                 String phraseLc = tmm.group(1).trim().replaceAll("\\s+", " ");
@@ -357,6 +388,31 @@ public class NLPService {
         if (q.contains("team")) entities.put("scope", "TEAM");
         if (q.contains("unit")) entities.put("scope", "UNIT");
 
+        // Guard: phrases like 'my team', 'our team', 'the team' should not be treated as person names.
+        // If they were captured as recipient/sender names, drop them and enforce TEAM scope instead.
+        String rnGuard = Optional.ofNullable(entities.get("recipientName")).map(String::trim).orElse(null);
+        String snGuard = Optional.ofNullable(entities.get("senderName")).map(String::trim).orElse(null);
+        if (rnGuard != null) {
+            String l = rnGuard.toLowerCase(Locale.ROOT);
+            if (l.equals("my team") || l.equals("our team") || l.equals("the team") || l.equals("team")) {
+                entities.remove("recipientName");
+                entities.put("scope", "TEAM");
+            } else if (l.equals("my unit") || l.equals("our unit") || l.equals("the unit") || l.equals("unit")) {
+                entities.remove("recipientName");
+                entities.put("scope", "UNIT");
+            }
+        }
+        if (snGuard != null) {
+            String l = snGuard.toLowerCase(Locale.ROOT);
+            if (l.equals("my team") || l.equals("our team") || l.equals("the team") || l.equals("team")) {
+                entities.remove("senderName");
+                entities.put("scope", "TEAM");
+            } else if (l.equals("my unit") || l.equals("our unit") || l.equals("the unit") || l.equals("unit")) {
+                entities.remove("senderName");
+                entities.put("scope", "UNIT");
+            }
+        }
+
         // Level keywords (idempotent if already set)
         if (tset.contains("gold")) entities.put("level", "Gold");
         else if (tset.contains("silver")) entities.put("level", "Silver");
@@ -374,127 +430,66 @@ public class NLPService {
         return result;
     }
 
-    private int scoreIntent(Set<String> tokens, List<String> keys) {
-        int s = 0;
-        for (String k : keys) if (tokens.contains(k)) s++;
-        return s;
-    }
-
-    private String titleCase(String s) {
-        if (s == null || s.isBlank()) return s;
-        StringBuilder out = new StringBuilder();
-        for (String part : s.split(" ")) {
-            if (part.isBlank()) continue;
-            out.append(part.substring(0,1).toUpperCase(Locale.ROOT));
-            if (part.length() > 1) out.append(part.substring(1));
-            out.append(' ');
+    private int scoreIntent(Set<String> tokens, List<String> keywords) {
+        int score = 0;
+        for (String kw : keywords) {
+            if (tokens.contains(kw)) score++;
         }
-        return out.toString().trim();
+        return score;
     }
 
-    private String join(String[] arr, int start, int end) {
+    private String titleCase(String input) {
+        if (input == null || input.isEmpty()) return input;
+        String[] words = input.split(" ");
+        StringBuilder titleCase = new StringBuilder();
+        for (String word : words) {
+            if (titleCase.length() > 0) titleCase.append(' ');
+            titleCase.append(Character.toUpperCase(word.charAt(0))).append(word.substring(1).toLowerCase());
+        }
+        return titleCase.toString();
+    }
+
+    private String join(String[] tokens, int start, int end) {
         StringBuilder sb = new StringBuilder();
         for (int i = start; i < end; i++) {
             if (sb.length() > 0) sb.append(' ');
-            sb.append(arr[i]);
+            sb.append(tokens[i]);
         }
         return sb.toString();
     }
 
     private String extractIsoDateTime(String text) {
-        List<String> dateCandidates = new ArrayList<>();
-        if (dateFinder != null) {
-            String[] rawTokens = tokenizer != null ? tokenizer.tokenize(text) : text.split("\\s+");
-            Span[] spans = dateFinder.find(rawTokens);
-            for (Span s : spans) {
-                StringBuilder sb = new StringBuilder();
-                for (int i = s.getStart(); i < s.getEnd(); i++) {
-                    if (sb.length() > 0) sb.append(' ');
-                    sb.append(rawTokens[i]);
+        // First, try to parse as ISO instant
+        try {
+            Instant instant = Instant.parse(text.trim());
+            return instant.toString(); // toString() gives us the ISO 8601 representation
+        } catch (DateTimeParseException e) {
+            // Ignore, will try regex fallback
+        }
+        // Regex fallback: match common date/time patterns and convert to ISO
+        // This is a simplified example and may not cover all cases
+        Pattern pattern = Pattern.compile(
+                "(\\d{1,4}[-/\\.]\\d{1,2}[-/\\.]\\d{1,4})" + // Date: yyyy-mm-dd or similar
+                "(?:[ T](\\d{1,2}:\\d{2}(?::\\d{2})?)([+-]\\d{2}:?\\d{2}|Z)?)?", // Time: hh:mm:ss or similar, optional
+                Pattern.CASE_INSENSITIVE);
+        Matcher matcher = pattern.matcher(text);
+        if (matcher.find()) {
+            String datePart = matcher.group(1);
+            String timePart = matcher.group(2);
+            String zonePart = matcher.group(3);
+            // Combine date and time parts, adjust timezone if necessary
+            String isoDateTime = datePart;
+            if (timePart != null) {
+                isoDateTime += "T" + timePart;
+                if (zonePart != null) {
+                    isoDateTime += zonePart;
+                } else {
+                    isoDateTime += "Z"; // Assume UTC if no zone info
                 }
-                String dt = sb.toString().trim();
-                if (!dt.isEmpty()) dateCandidates.add(dt);
             }
-            dateFinder.clearAdaptiveData();
-        }
-        Pattern d1 = Pattern.compile("(\\b\\d{1,2}/\\d{1,2}/\\d{4}\\b)");
-        Matcher m1 = d1.matcher(text);
-        if (m1.find()) dateCandidates.add(m1.group(1));
-        Pattern d2 = Pattern.compile("(\\b\\d{4}-\\d{2}-\\d{2}\\b)");
-        Matcher m2 = d2.matcher(text);
-        if (m2.find()) dateCandidates.add(m2.group(1));
-        Pattern d3 = Pattern.compile("(\\b\\d{1,2}-\\d{1,2}-\\d{4}\\b)");
-        Matcher m3 = d3.matcher(text);
-        if (m3.find()) dateCandidates.add(m3.group(1));
-
-        if (dateCandidates.isEmpty()) return null;
-
-        List<String> timeCandidates = new ArrayList<>();
-        if (timeFinder != null) {
-            String[] rawTokens = tokenizer != null ? tokenizer.tokenize(text) : text.split("\\s+");
-            Span[] spans = timeFinder.find(rawTokens);
-            for (Span s : spans) {
-                StringBuilder sb = new StringBuilder();
-                for (int i = s.getStart(); i < s.getEnd(); i++) {
-                    if (sb.length() > 0) sb.append(' ');
-                    sb.append(rawTokens[i]);
-                }
-                String tt = sb.toString().trim();
-                if (!tt.isEmpty()) timeCandidates.add(tt);
-            }
-            timeFinder.clearAdaptiveData();
-        }
-        Pattern t24 = Pattern.compile("(\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b)");
-        Matcher mt24 = t24.matcher(text);
-        if (mt24.find()) timeCandidates.add(mt24.group(1));
-        Pattern t12a = Pattern.compile("(\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:am|pm)\\b)", Pattern.CASE_INSENSITIVE);
-        Matcher mt12a = t12a.matcher(text);
-        if (mt12a.find()) timeCandidates.add(mt12a.group(1));
-        Pattern t12b = Pattern.compile("(\\b\\d{1,2}\\s*(?:am|pm)\\b)", Pattern.CASE_INSENSITIVE);
-        Matcher mt12b = t12b.matcher(text);
-        if (mt12b.find()) timeCandidates.add(mt12b.group(1));
-
-        String time = timeCandidates.isEmpty() ? null : timeCandidates.get(0);
-
-        for (String cand : dateCandidates) {
-            String iso = tryParseToIso(cand, time);
-            if (iso != null) return iso;
-        }
-        return null;
-    }
-
-    private String tryParseToIso(String dateText, String timeText) {
-        dateText = dateText.trim();
-        String[] datePatterns = new String[]{
-                "dd/MM/yyyy", "d/M/yyyy", "yyyy-MM-dd", "dd-MM-yyyy"
-        };
-        for (String dp : datePatterns) {
-            try {
-                DateTimeFormatter df = DateTimeFormatter.ofPattern(dp);
-                LocalDate ld = LocalDate.parse(dateText, df);
-                if (timeText != null) {
-                    LocalTime lt = parseTimeFlexible(timeText);
-                    if (lt != null) {
-                        return LocalDateTime.of(ld, lt).atZone(ZoneOffset.UTC).toInstant().toString();
-                    }
-                }
-                return ld.atStartOfDay(ZoneOffset.UTC).toInstant().toString();
-            } catch (DateTimeParseException ignored) {}
-        }
-        return null;
-    }
-
-    private LocalTime parseTimeFlexible(String timeText) {
-        String t = timeText.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
-        String[] timePatterns = new String[]{
-                "H:mm:ss", "HH:mm:ss", "H:mm", "HH:mm", "h:mm:ss a", "h:mm a", "h a"
-        };
-        for (String tp : timePatterns) {
-            try {
-                DateTimeFormatter tf = DateTimeFormatter.ofPattern(tp, Locale.ENGLISH);
-                return LocalTime.parse(t.toUpperCase(Locale.ROOT), tf);
-            } catch (DateTimeParseException ignored) {}
+            return isoDateTime;
         }
         return null;
     }
 }
+

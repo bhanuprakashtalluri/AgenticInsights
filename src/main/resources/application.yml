@@ -26,7 +26,14 @@ spring:
       locations: classpath:graphql/
   ai:
     openai:
-      api-key: ${OPENAI_API_KEY:}
+      api-key: ${GROQ_API_KEY}
+      base-url: ${GROQ_BASE_URL}
+      chat:
+        options:
+          model: ${GROQ_MODEL}
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: false
 
 logging:
   level:
@@ -48,10 +55,6 @@ management:
         include: "health,info"
 
 springai:
-  groq:
-    api-key: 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
-    base-url: https://api.groq.com/openai/v1
-    model: openai/gpt-oss-20b
   recognition:
     enabled: true
     followup-temperature: 0.2

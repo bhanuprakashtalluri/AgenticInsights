@@ -84,43 +84,61 @@ public class CreateRecognitionService {
         }
         if (recipient == null) return "Could not resolve recipient. Please specify recipient email or full name.";
 
+        // Prefer entities provided by LLM/NLP for type, level, category
+        String providedType = Optional.ofNullable(e.get("type")).orElse("").trim();
+        String providedLevel = Optional.ofNullable(e.get("level")).orElse("").trim();
+        String providedCategory = Optional.ofNullable(e.get("category")).orElse("").trim();
+
         // DB-only resolution for type, level, category based on raw user text
         String rawText = Optional.ofNullable(e.get("rawText")).orElse("");
         String textLower = rawText.toLowerCase(Locale.ROOT);
 
-        // RecognitionType by DB lookup (contains match on rawText); if none, leave null
-        RecognitionType rtype = recognitionTypeRepository.findAll().stream()
-                .filter(t -> t.getTypeName() != null && !t.getTypeName().isBlank() && textLower.contains(t.getTypeName().toLowerCase(Locale.ROOT)))
-                .findFirst().orElse(null);
+        // RecognitionType resolution: use provided type first
+        RecognitionType rtype = null;
+        if (!providedType.isBlank()) {
+            List<RecognitionType> matches = recognitionTypeRepository.findByTypeNameContainingIgnoreCase(providedType);
+            if (!matches.isEmpty()) rtype = matches.get(0);
+        }
+        if (rtype == null) {
+            // Fallback: search by raw text contains
+            rtype = recognitionTypeRepository.findAll().stream()
+                    .filter(t -> t.getTypeName() != null && !t.getTypeName().isBlank() && textLower.contains(t.getTypeName().toLowerCase(Locale.ROOT)))
+                    .findFirst().orElse(null);
+        }
 
-        // Level from DB distinct levels; if none, leave empty
-        String level = "";
-        try {
-            List<String> levels = recognitionRepository.findDistinctLevelsLower();
-            // choose the first occurrence; could be extended to prefer longest
-            Optional<String> matched = levels.stream().filter(lv -> !lv.isBlank() && textLower.contains(lv)).findFirst();
-            if (matched.isPresent()) level = titleCase(matched.get());
-        } catch (Exception ignored) {}
+        // Level: prefer provided value; else try DB known levels in text
+        String level = providedLevel;
+        if (level.isBlank()) {
+            try {
+                List<String> levels = recognitionRepository.findDistinctLevelsLower();
+                Optional<String> matched = levels.stream().filter(lv -> !lv.isBlank() && textLower.contains(lv)).findFirst();
+                if (matched.isPresent()) level = titleCase(matched.get());
+            } catch (Exception ignored) {}
+        }
 
-        // Category from DB distinct categories; prefer longest contained; if none, leave null
-        String category = null;
-        try {
-            List<String> cats = recognitionRepository.findDistinctCategoriesLower();
-            String best = null; int bestLen = -1;
-            for (String c : cats) {
-                if (c == null || c.isBlank()) continue;
-                int idx = textLower.indexOf(c);
-                if (idx >= 0 && c.length() > bestLen) { best = c; bestLen = c.length(); }
-            }
-            if (best != null) category = titleCase(best);
-        } catch (Exception ignored) {}
+        // Category: prefer provided value; else choose best contained DB category
+        String category = providedCategory.isBlank() ? null : providedCategory;
+        if (category == null) {
+            try {
+                List<String> cats = recognitionRepository.findDistinctCategoriesLower();
+                String best = null; int bestLen = -1;
+                for (String c : cats) {
+                    if (c == null || c.isBlank()) continue;
+                    int idx = textLower.indexOf(c);
+                    if (idx >= 0 && c.length() > bestLen) { best = c; bestLen = c.length(); }
+                }
+                if (best != null) category = titleCase(best);
+            } catch (Exception ignored) {}
+        }
 
         String message = e.getOrDefault("message", "");
 
-        // Points: only infer defaults if DB resolved Award and level present
+        // Points: only infer defaults if Award and level present
         Integer pts = null;
         try { pts = Integer.parseInt(e.getOrDefault("points", "")); } catch (NumberFormatException ignored) {}
-        if ((pts == null || pts == 0) && rtype != null && rtype.getTypeName() != null && rtype.getTypeName().equalsIgnoreCase("award") && level != null && !level.isBlank()) {
+        boolean isAward = (rtype != null && rtype.getTypeName() != null && rtype.getTypeName().equalsIgnoreCase("award"))
+                || providedType.equalsIgnoreCase("award");
+        if ((pts == null || pts == 0) && isAward && level != null && !level.isBlank()) {
             if ("Gold".equalsIgnoreCase(level)) pts = 30;
             else if ("Silver".equalsIgnoreCase(level)) pts = 25;
             else if ("Bronze".equalsIgnoreCase(level)) pts = 20;
@@ -150,7 +168,7 @@ public class CreateRecognitionService {
         String safeMessage = (message == null ? "" : message);
         return "Created recognition for " + (recipient.getFirstName() + " " + recipient.getLastName()).trim()
                 + (rtype != null ? (" of type " + rtype.getTypeName()) : "")
-                + (level != null && !level.isBlank()?" at level " + level:"")
+                + (level != null && !level.isBlank()? " at level " + level:"")
                 + (pts != null? (" with " + pts + " points") : "")
                 + (category != null && !category.isBlank()? (" in category " + category) : "")
                 + (safeMessage.isEmpty() ? "" : " and message: " + safeMessage);
