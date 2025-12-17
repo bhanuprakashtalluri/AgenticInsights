@@ -108,6 +108,59 @@ public class NLPService {
 
         Map<String, String> entities = new HashMap<>();
 
+        // Subject/object detection: employees vs recognitions
+        boolean mentionsEmployees = tset.contains("employee") || tset.contains("employees") || q.contains("team members") || q.contains("colleagues")
+                || q.matches(".*\\bteam\\s*lead(s)?\\b.*") || tset.contains("teamlead") || tset.contains("teamleads")
+                || tset.contains("manager") || tset.contains("managers");
+        boolean mentionsRecognitions = tset.contains("recognition") || tset.contains("recognitions") || tset.contains("award") || tset.contains("ecard") || tset.contains("kudos");
+        if (mentionsEmployees) {
+            int ei = indexOfAny(q, List.of("employees", "employee", "team members", "colleagues"));
+            int ri = indexOfAny(q, List.of("recognitions", "recognition", "award", "ecard", "kudos"));
+            boolean employeesFirst = ei >= 0 && (ri < 0 || ei <= ri);
+            boolean directiveStart = q.matches("^\\s*(list|show|display|view|see|create|add|hire|new|update|edit|promote|demote|delete|remove|terminate|fire).{0,120}\\b(employees|employee)\\b.*");
+            if (employeesFirst || directiveStart || !mentionsRecognitions) {
+                entities.put("object", "employees");
+            }
+            // Action detection for employees
+            if (tset.contains("create") || tset.contains("add") || tset.contains("hire") || tset.contains("new")) {
+                entities.put("action", "create");
+            } else if (tset.contains("update") || tset.contains("edit") || tset.contains("promote") || tset.contains("demote") || tset.contains("change") || tset.contains("set")) {
+                entities.put("action", "update");
+                // Role capture for promote/demote: "to <role>"
+                Matcher roleM = Pattern.compile("\\bto\\s+(employee|team\\s*lead|teamlead|manager|admin)\\b", Pattern.CASE_INSENSITIVE).matcher(text);
+                if (roleM.find()) {
+                    String roleWord = roleM.group(1).toLowerCase(Locale.ROOT).replaceAll("\\s+", "");
+                    String roleNorm = switch (roleWord) {
+                        case "teamlead", "teamleader" -> "teamlead";
+                        case "manager" -> "manager";
+                        case "admin" -> "admin";
+                        default -> "employee";
+                    };
+                    entities.put("role", roleNorm);
+                }
+            } else if (tset.contains("delete") || tset.contains("remove") || tset.contains("terminate") || tset.contains("fire")) {
+                entities.put("action", "delete");
+            }
+            // Try to capture an employee id if present
+            Matcher empId = Pattern.compile("\\b(?:employee\\s*)?(?:id\\s*)?(\\d{1,10})\\b").matcher(q);
+            if (empId.find()) {
+                entities.put("id", empId.group(1));
+            }
+            // Special phrases for employees domain
+            if (q.matches(".*\\bunder\\s+me\\b.*")) {
+                entities.put("managerSelf", "true");
+            }
+            if (tset.contains("everyone") || q.contains("all the employees") || q.contains("all employees")) {
+                entities.put("everyone", "true");
+            }
+            // Role filter: teamleads/managers
+            if (q.matches(".*\\b(team\\s*leads|teamleads|team\\s*lead)\\b.*")) {
+                entities.put("roleFilter", "teamlead");
+            } else if (q.matches(".*\\b(managers|manager)\\b.*")) {
+                entities.put("roleFilter", "manager");
+            }
+        }
+
         // Status
         if (tset.contains("pending")) entities.put("status", "PENDING");
         else if (tset.contains("approved")) entities.put("status", "APPROVED");
@@ -158,6 +211,12 @@ public class NLPService {
         Matcher fm = fromPattern.matcher(q);
         if (fm.find()) {
             entities.put("senderName", titleCase(fm.group(1).trim()));
+        }
+        // Manager filter: 'under <name>'
+        Pattern underPattern = Pattern.compile("\\bunder\\s+([a-zA-Z]+(?:\\s+[a-zA-Z]+){0,3})\\b");
+        Matcher um = underPattern.matcher(q);
+        if (um.find()) {
+            entities.put("managerName", titleCase(um.group(1).trim()));
         }
         Pattern ofPattern = Pattern.compile("\\bof\\s+([a-zA-Z]+(?:\\s+[a-zA-Z]+){0,3})\\b");
         Matcher om = ofPattern.matcher(q);
@@ -377,7 +436,7 @@ public class NLPService {
                     }
                     if (foundPhrase != null) {
                         category = titleCase(foundPhrase);
-                    }
+                      }
                     if (category != null) entities.put("category", category);
                     if (!entities.containsKey("message")) entities.put("message", messageText);
                 }
@@ -438,6 +497,16 @@ public class NLPService {
         return score;
     }
 
+    // New helper: earliest index of any needle in haystack, -1 if none
+    private int indexOfAny(String haystack, List<String> needles) {
+        int idx = -1;
+        for (String n : needles) {
+            int i = haystack.indexOf(n);
+            if (i >= 0 && (idx < 0 || i < idx)) idx = i;
+        }
+        return idx;
+    }
+
     private String titleCase(String input) {
         if (input == null || input.isEmpty()) return input;
         String[] words = input.split(" ");
@@ -470,7 +539,7 @@ public class NLPService {
         // This is a simplified example and may not cover all cases
         Pattern pattern = Pattern.compile(
                 "(\\d{1,4}[-/\\.]\\d{1,2}[-/\\.]\\d{1,4})" + // Date: yyyy-mm-dd or similar
-                "(?:[ T](\\d{1,2}:\\d{2}(?::\\d{2})?)([+-]\\d{2}:?\\d{2}|Z)?)?", // Time: hh:mm:ss or similar, optional
+                "(?:[ T](\\d{1,2}:\\d{2}(?::\\d{2})?)([+-]\\d{2}:?\\d{2}|Z)?)?",
                 Pattern.CASE_INSENSITIVE);
         Matcher matcher = pattern.matcher(text);
         if (matcher.find()) {
@@ -492,4 +561,3 @@ public class NLPService {
         return null;
     }
 }
-

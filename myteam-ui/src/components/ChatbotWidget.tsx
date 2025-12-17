@@ -80,10 +80,25 @@ const ChatbotWidget: React.FC = () => {
       const botNow = new Date().toISOString();
       setMessages(prev => [...prev, { role: 'bot', text: reply, at: botNow }]);
       if (items.length > 0) {
-        const formatted = items.map((it: any) => {
-          const date = it.sentAt ? new Date(it.sentAt).toLocaleString() : '-';
-          return `#${it.id} • ${it.recognitionTypeName || '-'} • ${it.awardPoints || 0} pts\nFrom: ${it.senderName || '-'} → To: ${it.recipientName || '-'}\nStatus: ${it.approvalStatus || '-'} • Date: ${date}\nMessage: ${it.message || '-'}`;
-        }).join('\n\n');
+        const looksLikeRecognition = !!items[0].recognitionTypeName || (!!items[0].senderName && !!items[0].recipientName);
+        const looksLikeEmployee = !!items[0].email || !!items[0].firstName || (!!items[0].role && !items[0].recognitionTypeName);
+        let formatted = '';
+        if (looksLikeEmployee && !looksLikeRecognition) {
+          formatted = items.map((it: any) => {
+            const name = [it.firstName, it.lastName].filter(Boolean).join(' ') || '-';
+            const role = it.role || '-';
+            const email = it.email || '-';
+            const unit = (it.unitId ?? '-') + '';
+            const mgr = (it.managerId ?? '-') + '';
+            const joined = it.joiningDate || '-';
+            return `#${it.id} • ${name} • ${role}\nEmail: ${email} • Unit: ${unit} • Manager: ${mgr}\nJoined: ${joined}`;
+          }).join('\n\n');
+        } else {
+          formatted = items.map((it: any) => {
+            const date = it.sentAt ? new Date(it.sentAt).toLocaleString() : '-';
+            return `#${it.id} • ${it.recognitionTypeName || '-'} • ${it.awardPoints || 0} pts\nFrom: ${it.senderName || '-'} → To: ${it.recipientName || '-'}\nStatus: ${it.approvalStatus || '-'} • Date: ${date}\nMessage: ${it.message || '-'}`;
+          }).join('\n\n');
+        }
         const botNow2 = new Date().toISOString();
         setMessages(prev => [...prev, { role: 'bot', text: formatted, at: botNow2 }]);
       }
@@ -127,7 +142,7 @@ const ChatbotWidget: React.FC = () => {
           <div style={inputBarStyle}>
             <input
               type="text"
-              placeholder="Ask: Show all pending recognitions…"
+              placeholder="Ask: Show all pending recognitions or list all the employees…"
               value={text}
               onChange={e => setText(e.target.value)}
               onKeyDown={e => { if (e.key === 'Enter') send(); }}

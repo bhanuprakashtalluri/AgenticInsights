@@ -26,9 +26,10 @@ public class ChatbotController {
     private final CreateRecognitionService createService;
     private final org.example.service.LlmRecognitionService llmService;
     private final RecognitionApprovalService approvalService;
+    private final org.example.repository.EmployeeRepository employeeRepository;
 
-    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService, org.example.service.LlmRecognitionService llmService, RecognitionApprovalService approvalService) {
-        this.nlp = nlp; this.history = history; this.queryService = queryService; this.createService = createService; this.llmService = llmService; this.approvalService = approvalService;
+    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService, org.example.service.LlmRecognitionService llmService, RecognitionApprovalService approvalService, org.example.repository.EmployeeRepository employeeRepository) {
+        this.nlp = nlp; this.history = history; this.queryService = queryService; this.createService = createService; this.llmService = llmService; this.approvalService = approvalService; this.employeeRepository = employeeRepository;
     }
 
     public record ChatRequest(String message) {}
@@ -113,11 +114,13 @@ public class ChatbotController {
                 } catch (Exception ex) {
                     String msg = "I had trouble contacting the AI service. Please try again in a moment.";
                     history.append(userEmail, "bot", msg);
-                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), Map.of()));
                 }
             }
 
-            ChatResponse resp = handleIntent(intent, initialEntities, auth, userEmail);
+            Map<String, String> entities = new HashMap<>(initialEntities);
+            String object = entities.getOrDefault("object", "recognitions");
+            ChatResponse resp = handleIntent(intent, entities, auth, userEmail);
             history.append(userEmail, "bot", resp.reply());
             return ResponseEntity.ok(resp);
         } catch (Exception e) {
@@ -127,10 +130,58 @@ public class ChatbotController {
         }
     }
 
+    private void enrichEmployeeFilters(Map<String,String> e) {
+        String raw = Optional.ofNullable(e.get("rawText")).orElse("");
+        String lc = raw.toLowerCase(java.util.Locale.ROOT);
+        // Ensure object is employees if the text clearly targets employees
+        if (!"employees".equalsIgnoreCase(e.get("object"))) {
+            if (lc.matches(".*\\b(employees|team\\s*lead|teamlead|manager|managers)\\b.*")) {
+                e.put("object", "employees");
+            }
+        }
+        // managerSelf: "under me"
+        if (!"true".equalsIgnoreCase(e.get("managerSelf")) && lc.matches(".*\\bunder\\s+me\\b.*")) {
+            e.put("managerSelf", "true");
+        }
+        // managerName: "under <name>" (simple greedy name capture)
+        if (!e.containsKey("managerName")) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)\\bunder\\s+([a-zA-Z]+(?:\\s+[a-zA-Z]+){0,3})\\b").matcher(raw);
+            if (m.find()) {
+                String name = m.group(1).trim().replaceAll("\\s+", " ");
+                if (!name.equalsIgnoreCase("me")) e.put("managerName", name);
+            }
+        }
+        // roleFilter: teamlead(s) or manager(s)
+        if (!e.containsKey("roleFilter")) {
+            if (lc.matches(".*\\b(team\\s*leads?|teamleads?)\\b.*")) e.put("roleFilter", "teamlead");
+            else if (lc.matches(".*\\b(managers?)\\b.*")) e.put("roleFilter", "manager");
+        }
+        // everyone hint
+        if (!"true".equalsIgnoreCase(e.get("everyone"))) {
+            if (lc.contains("all employees") || lc.contains("all the employees") || lc.contains("everyone")) {
+                e.put("everyone", "true");
+            }
+        }
+    }
+
     private ChatResponse handleIntent(String intent, Map<String, String> e, Authentication auth, String userEmail) {
+        // Employee CRUD routing if explicitly targeted
+        String object = e.get("object");
+        String action = e.get("action");
+        if ("employees".equalsIgnoreCase(object)) {
+            if ("create".equalsIgnoreCase(action)) return createEmployeeViaChat(e, auth);
+            if ("update".equalsIgnoreCase(action) || "edit".equalsIgnoreCase(action) || "promote".equalsIgnoreCase(action) || "demote".equalsIgnoreCase(action)) return updateEmployeeViaChat(e, auth);
+            if ("delete".equalsIgnoreCase(action) || "remove".equalsIgnoreCase(action)) return deleteEmployeeViaChat(e, auth);
+        }
         switch (intent) {
             case "show":
             case "search":
+                // Decide whether to show employees or recognitions; enrich filters from raw text for robustness
+                if ("employees".equalsIgnoreCase(e.get("object")) || Optional.ofNullable(e.get("rawText")).orElse("").toLowerCase(java.util.Locale.ROOT).matches(".*\\b(employees|team\\s*lead|teamlead|manager|managers)\\b.*")) {
+                    if (!"employees".equalsIgnoreCase(e.get("object"))) e.put("object", "employees");
+                    enrichEmployeeFilters(e);
+                    return buildEmployeeShowReply(e, auth);
+                }
                 return buildShowReply(e);
             case "approve":
                 return new ChatResponse(approveReply(e, auth), List.of(), e);
@@ -139,92 +190,109 @@ public class ChatbotController {
             case "create":
                 return new ChatResponse("Let's gather the details to create your recognition. Please describe it.", List.of(), e);
             default:
-                return new ChatResponse("Hi! Try queries like: 'Show all pending recognitions', 'Show all recognitions from David', 'Approve recognition 123 with message \"Great work\"'.", List.of(), e);
+                return new ChatResponse("Hi! Try queries like: 'Show all pending recognitions', 'List all the employees', 'Promote employee 12 to Teamlead', 'Delete employee 34'.", List.of(), e);
         }
     }
 
-    // Returns the first required field that is missing or empty, or null if all are present and non-empty
-    private String firstNullOrEmptyField(Map<String, String> e) {
-        List<String> requiredFields = getRequiredFieldsForType(e.get("type"));
-        for (String field : requiredFields) {
-            String val = e.get(field);
-            if (val == null || val.trim().isEmpty()) {
-                return field;
+    // Minimal employee create from chat (expects: firstName, lastName, email, role?)
+    private ChatResponse createEmployeeViaChat(Map<String,String> e, Authentication auth) {
+        try {
+            org.example.dto.EmployeeCreateRequest req = new org.example.dto.EmployeeCreateRequest();
+            req.firstName = e.get("firstName");
+            req.lastName = e.get("lastName");
+            req.email = e.get("email");
+            if (e.get("role") != null) req.role = e.get("role");
+            if (e.get("unitId") != null) req.unitId = Long.parseLong(e.get("unitId"));
+            if (e.get("managerId") != null) req.managerId = Long.parseLong(e.get("managerId"));
+            // Delegate to controller constraints by using repository directly with auth checks similar to EmployeeController
+            // Here we mirror the same checks
+            String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+            org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
+            if ("ROLE_TEAMLEAD".equals(role)) {
+                if (actor == null) return new ChatResponse("You are not allowed to create employees.", List.of(), e);
+                if (req.managerId == null) req.managerId = actor.getId();
+                if (req.unitId == null) req.unitId = actor.getUnitId();
+                if (!actor.getId().equals(req.managerId) || (actor.getUnitId()!=null && req.unitId!=null && !actor.getUnitId().equals(req.unitId)))
+                    return new ChatResponse("Teamleads can only create employees in their own team and unit.", List.of(), e);
+                if (req.role != null && (req.role.equalsIgnoreCase("manager") || req.role.equalsIgnoreCase("admin")))
+                    return new ChatResponse("Teamleads cannot create manager/admin users.", List.of(), e);
+            } else if ("ROLE_MANAGER".equals(role)) {
+                if (actor == null) return new ChatResponse("You are not allowed to create employees.", List.of(), e);
+                if (req.unitId == null) req.unitId = actor.getUnitId();
+                if (actor.getUnitId()!=null && req.unitId!=null && !actor.getUnitId().equals(req.unitId))
+                    return new ChatResponse("Managers can only create employees within their unit.", List.of(), e);
+                if (req.role != null && req.role.equalsIgnoreCase("admin"))
+                    return new ChatResponse("Managers cannot create admin users.", List.of(), e);
             }
+            org.example.model.Employee emp = new org.example.model.Employee();
+            emp.setFirstName(req.firstName);
+            emp.setLastName(req.lastName);
+            emp.setEmail(req.email);
+            emp.setRole(req.role == null ? "employee" : req.role);
+            emp.setUnitId(req.unitId);
+            emp.setManagerId(req.managerId);
+            org.example.model.Employee saved = employeeRepository.save(emp);
+            Map<String,Object> item = new LinkedHashMap<>();
+            item.put("id", saved.getId()); item.put("firstName", saved.getFirstName()); item.put("lastName", saved.getLastName()); item.put("email", saved.getEmail()); item.put("role", saved.getRole());
+            return new ChatResponse("Employee created.", List.of(item), e);
+        } catch (Exception ex) {
+            return new ChatResponse("Failed to create employee: " + ex.getMessage(), List.of(), e);
         }
-        return null;
     }
 
-    // Returns the next required field that is missing or empty, or null if all are present and non-empty
-    private String nextMissing(Map<String, String> entities) {
-        List<String> requiredFields = getRequiredFieldsForType(entities.get("type"));
-        for (String field : requiredFields) {
-            String val = entities.get(field);
-            if (val == null || val.trim().isEmpty()) {
-                return field;
-            }
+    private ChatResponse updateEmployeeViaChat(Map<String,String> e, Authentication auth) {
+        String idStr = e.getOrDefault("id", extractFirstNumber(e.getOrDefault("rawText","")));
+        if (idStr == null) return new ChatResponse("Please specify which employee (by id).", List.of(), e);
+        Optional<org.example.model.Employee> opt = employeeRepository.findById(Long.parseLong(idStr));
+        if (opt.isEmpty()) return new ChatResponse("Employee not found.", List.of(), e);
+        org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
+        String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        org.example.model.Employee target = opt.get();
+        if ("ROLE_TEAMLEAD".equals(role)) {
+            if (actor == null || target.getManagerId() == null || !target.getManagerId().equals(actor.getId()))
+                return new ChatResponse("You can only edit your team's employees.", List.of(), e);
+        } else if ("ROLE_MANAGER".equals(role)) {
+            if (actor == null || target.getUnitId() == null || !target.getUnitId().equals(actor.getUnitId()))
+                return new ChatResponse("You can only edit employees in your unit.", List.of(), e);
         }
-        return null;
+        // Apply simple promotions/demotions if provided
+        if (e.containsKey("role")) target.setRole(e.get("role"));
+        if (e.containsKey("firstName")) target.setFirstName(e.get("firstName"));
+        if (e.containsKey("lastName")) target.setLastName(e.get("lastName"));
+        if (e.containsKey("email")) target.setEmail(e.get("email"));
+        if (e.containsKey("managerId")) target.setManagerId(Long.parseLong(e.get("managerId")));
+        if (e.containsKey("unitId")) target.setUnitId(Long.parseLong(e.get("unitId")));
+        employeeRepository.save(target);
+        return new ChatResponse("Employee updated.", List.of(Map.of("id", target.getId(), "role", target.getRole())), e);
     }
 
-    // Returns the list of required fields based on the recognition type
-    private List<String> getRequiredFieldsForType(String type) {
-        List<String> ordered = new ArrayList<>();
-        ordered.add("type");
-        if (type == null) {
-            return ordered;
+    private ChatResponse deleteEmployeeViaChat(Map<String,String> e, Authentication auth) {
+        String idStr = e.getOrDefault("id", extractFirstNumber(e.getOrDefault("rawText","")));
+        if (idStr == null) return new ChatResponse("Please specify which employee to delete (by id).", List.of(), e);
+        Optional<org.example.model.Employee> opt = employeeRepository.findById(Long.parseLong(idStr));
+        if (opt.isEmpty()) return new ChatResponse("Employee not found.", List.of(), e);
+        org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
+        String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        org.example.model.Employee target = opt.get();
+        if ("ROLE_TEAMLEAD".equals(role)) {
+            if (actor == null || target.getManagerId() == null || !target.getManagerId().equals(actor.getId()))
+                return new ChatResponse("You can only delete your team's employees.", List.of(), e);
+        } else if ("ROLE_MANAGER".equals(role)) {
+            if (actor == null || target.getUnitId() == null || !target.getUnitId().equals(actor.getUnitId()))
+                return new ChatResponse("You can only delete employees in your unit.", List.of(), e);
         }
-        String t = type.trim().toLowerCase(Locale.ROOT);
-        if (t.equals("award")) {
-            ordered.add("level");
-        }
-        ordered.add("category");
-        // Points are derived for awards
-        if (!t.equals("award")) {
-            ordered.add("points");
-        }
-        ordered.add("recipient");
-        return ordered;
+        employeeRepository.deleteById(target.getId());
+        return new ChatResponse("Employee deleted.", List.of(Map.of("id", target.getId())), e);
     }
 
-    private record Missing(boolean needType, boolean needLevel, boolean needCategory) {
-        boolean hasMissing() { return needType || needLevel || needCategory; }
-        String firstMissing() { return needType?"type": needLevel?"level": needCategory?"category": null; }
-    }
-
-    private Missing missingAttributes(Map<String, String> e) {
-        // CreateRecognitionService now resolves from DB based on rawText. We probe minimally here by keywords
-        String raw = e.getOrDefault("rawText", "").toLowerCase(Locale.ROOT);
-        boolean hasType = raw.contains("award") || raw.contains("kudos") || raw.contains("ecard");
-        boolean hasLevel = raw.contains("gold") || raw.contains("silver") || raw.contains("bronze");
-        boolean hasCategory = false; // we let DB decide; initially treat as missing to ask followup
-        return new Missing(!hasType, !hasLevel, !hasCategory);
-    }
-
-    private String promptFor(String field) {
-        return switch (field) {
-            case "type" -> "What type is this? (e.g., Award, Kudos, eCard)";
-            case "level" -> "Which level? (e.g., Gold, Silver, Bronze)";
-            case "category" -> "What category should we record? (e.g., Innovation, Leadership)";
-            case "recipient" -> "Who should receive this recognition? Please specify recipient email or full name.";
-            case "points" -> "How many points should this recognition have?";
-            case "message" -> "What message would you like to include?";
-            default -> "Please provide: " + field;
-        };
-    }
-
-    private boolean needsRecipientClarification(String reply) {
-        if (reply == null) return false;
-        String lower = reply.toLowerCase(Locale.ROOT);
-        return lower.contains("could not resolve recipient")
-                || lower.contains("multiple recipients")
-                || (lower.contains("recipient") && lower.contains("specify"));
+    private String extractFirstNumber(String text) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(\\d{1,10})\\b").matcher(text);
+        return m.find() ? m.group(1) : null;
     }
 
     private ChatResponse buildShowReply(Map<String, String> e) {
         StringBuilder sb = new StringBuilder("Showing recognitions");
         if (e.containsKey("status")) sb.append(" with status ").append(e.get("status"));
-        // Include human-friendly scope description
         String scope = e.get("scope");
         if (scope != null) {
             if ("TEAM".equalsIgnoreCase(scope)) sb.append(" of your team");
@@ -241,9 +309,100 @@ public class ChatbotController {
         return new ChatResponse(sb.toString(), items, e);
     }
 
+    private ChatResponse buildEmployeeShowReply(Map<String, String> e, Authentication auth) {
+        StringBuilder sb = new StringBuilder("Showing employees");
+        String scope = e.get("scope");
+        if (scope != null) {
+            if ("TEAM".equalsIgnoreCase(scope)) sb.append(" of your team");
+            else if ("UNIT".equalsIgnoreCase(scope)) sb.append(" of your unit");
+        }
+        String managerName = e.get("managerName");
+        if ("true".equalsIgnoreCase(e.get("managerSelf"))) {
+            sb.append(" under you");
+        } else if (managerName != null && !managerName.isBlank()) {
+            sb.append(" under ").append(managerName);
+        }
+        String roleFilter = e.get("roleFilter");
+        if (roleFilter != null) {
+            sb.append(" (role: ").append(roleFilter).append(")");
+        }
+        if ("true".equalsIgnoreCase(e.get("everyone"))) {
+            sb.append(" (everyone)");
+        }
+        sb.append(". Results will include full details.");
+        List<Map<String, Object>> items = listEmployeesAsItems(auth, e);
+        return new ChatResponse(sb.toString(), items, e);
+    }
+
+    private List<Map<String, Object>> listEmployeesAsItems(Authentication authentication, Map<String,String> e) {
+        if (authentication == null) return List.of();
+        String userRole = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        String userEmail = authentication.getName();
+        java.util.List<org.example.model.Employee> employees;
+        if (userRole.equals("ROLE_EMPLOYEE")) {
+            employees = employeeRepository.findByEmail(userEmail).map(java.util.List::of).orElse(java.util.List.of());
+        } else if (userRole.equals("ROLE_TEAMLEAD")) {
+            Long myManagerId = employeeRepository.findByEmail(userEmail).map(org.example.model.Employee::getId).orElse(-1L);
+            employees = employeeRepository.findAllByManagerId(myManagerId, org.springframework.data.domain.Pageable.unpaged()).getContent();
+        } else if (userRole.equals("ROLE_MANAGER")) {
+            Long myUnitId = employeeRepository.findByEmail(userEmail).map(org.example.model.Employee::getUnitId).orElse(-1L);
+            employees = employeeRepository.findAllByUnitId(myUnitId, org.springframework.data.domain.Pageable.unpaged()).getContent();
+        } else {
+            employees = employeeRepository.findAll(org.springframework.data.domain.Pageable.unpaged()).getContent();
+        }
+        // managerSelf filter: restrict to employees reporting to the current user
+        if ("true".equalsIgnoreCase(e.get("managerSelf"))) {
+            Long myId = employeeRepository.findByEmail(userEmail).map(org.example.model.Employee::getId).orElse(-1L);
+            employees = employees.stream().filter(emp -> myId.equals(emp.getManagerId())).toList();
+        }
+        // If a managerName filter is provided (e.g., "under David Brown"), narrow to that manager's team
+        String managerName = e.get("managerName");
+        if (managerName != null && !managerName.isBlank()) {
+            var candidates = employeeRepository
+                .findByFirstNameContainingIgnoreCaseOrLastNameContainingIgnoreCase(managerName, managerName, org.springframework.data.domain.Pageable.unpaged())
+                .getContent();
+            Long managerId = null;
+            if (!candidates.isEmpty()) {
+                // Prefer exact full-name match
+                String mnLc = managerName.toLowerCase(java.util.Locale.ROOT).trim();
+                for (var c : candidates) {
+                    String full = (c.getFirstName() + " " + c.getLastName()).toLowerCase(java.util.Locale.ROOT).trim();
+                    if (full.equals(mnLc)) { managerId = c.getId(); break; }
+                }
+                if (managerId == null) managerId = candidates.get(0).getId();
+            }
+            if (managerId != null) {
+                final Long mgrId = managerId; // make effectively final for lambda
+                employees = employees.stream().filter(emp -> mgrId.equals(emp.getManagerId())).toList();
+            } else {
+                employees = java.util.List.of();
+            }
+        }
+        // Role filter
+        String roleFilter = e.get("roleFilter");
+        if (roleFilter != null && !roleFilter.isBlank()) {
+            String rf = roleFilter.toLowerCase(java.util.Locale.ROOT);
+            employees = employees.stream().filter(emp -> rf.equals(String.valueOf(emp.getRole()).toLowerCase(java.util.Locale.ROOT))).toList();
+        }
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (org.example.model.Employee emp : employees) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", emp.getId());
+            m.put("uuid", emp.getUuid());
+            m.put("firstName", emp.getFirstName());
+            m.put("lastName", emp.getLastName());
+            m.put("email", emp.getEmail());
+            m.put("role", emp.getRole());
+            m.put("unitId", emp.getUnitId());
+            m.put("managerId", emp.getManagerId());
+            m.put("joiningDate", emp.getJoiningDate() != null ? emp.getJoiningDate().toString() : null);
+            items.add(m);
+        }
+        return items;
+    }
+
     private String approveReply(Map<String, String> e, Authentication auth) {
         if (!e.containsKey("id")) {
-            // fallback: any number in rawText
             String raw = e.getOrDefault("rawText", "");
             Matcher m = Pattern.compile("\\b(\\d{1,10})\\b").matcher(raw);
             if (m.find()) e.put("id", m.group(1));
