@@ -20,4 +20,5 @@ public interface EmployeeRepository extends JpaRepository<Employee, Long> {
     List<Employee> findAllByUuidIn(List<UUID> uuids);
     Page<Employee> findByFirstNameContainingIgnoreCaseOrLastNameContainingIgnoreCase(String firstName, String lastName, Pageable pageable);
     Page<Employee> findAllByUnitId(Long unitId, Pageable pageable);
+    Optional<Employee> findByFirstNameAndLastName(String firstName, String lastName);
 }

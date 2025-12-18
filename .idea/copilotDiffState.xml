@@ -3,6 +3,15 @@
   <component name="CopilotDiffPersistence">
     <option name="pendingDiffs">
       <map>
+        <entry key="$PROJECT_DIR$/.env">
+          <value>
+            <PendingDiffInfo>
+              <option name="filePath" value="$PROJECT_DIR$/.env" />
+              <option name="originalContent" value="GROQ_API_KEY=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&#10;GROQ_BASE_URL=https://api.groq.com/openai&#10;GROQ_MODEL=openai/gpt-oss-20b&#10;SPRINGAI_CHATBOT_HYBRID=false&#10;SPRINGAI_CHATBOT_AGENTIC_ENABLED=false&#10;" />
+              <option name="updatedContent" value="GROQ_API_KEY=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&#10;GROQ_BASE_URL=https://api.groq.com/openai&#10;GROQ_MODEL=openai/gpt-oss-20b&#10;SPRINGAI_CHATBOT_HYBRID=false&#10;SPRINGAI_CHATBOT_AGENTIC_ENABLED=false" />
+            </PendingDiffInfo>
+          </value>
+        </entry>
         <entry key="$PROJECT_DIR$/docs/Main.md">
           <value>
             <PendingDiffInfo>
