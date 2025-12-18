@@ -9,6 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.*;
@@ -27,9 +28,14 @@ public class ChatbotController {
     private final org.example.service.LlmRecognitionService llmService;
     private final RecognitionApprovalService approvalService;
     private final org.example.repository.EmployeeRepository employeeRepository;
+    private final org.example.service.AgenticChatService agentic;
+    private final org.example.repository.RecognitionRepository recognitionRepository;
+    private final org.example.repository.RecognitionTypeRepository recognitionTypeRepository;
 
-    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService, org.example.service.LlmRecognitionService llmService, RecognitionApprovalService approvalService, org.example.repository.EmployeeRepository employeeRepository) {
-        this.nlp = nlp; this.history = history; this.queryService = queryService; this.createService = createService; this.llmService = llmService; this.approvalService = approvalService; this.employeeRepository = employeeRepository;
+    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService, org.example.service.LlmRecognitionService llmService, RecognitionApprovalService approvalService, org.example.repository.EmployeeRepository employeeRepository, org.example.service.AgenticChatService agentic, org.example.repository.RecognitionRepository recognitionRepository, org.example.repository.RecognitionTypeRepository recognitionTypeRepository) {
+        this.nlp = nlp; this.history = history; this.queryService = queryService; this.createService = createService; this.llmService = llmService; this.approvalService = approvalService; this.employeeRepository = employeeRepository; this.agentic = agentic;
+        this.recognitionRepository = recognitionRepository;
+        this.recognitionTypeRepository = recognitionTypeRepository;
     }
 
     public record ChatRequest(String message) {}
@@ -47,9 +53,22 @@ public class ChatbotController {
             String userEmail = (auth != null ? auth.getName() : "anonymous");
             history.append(userEmail, "user", req.message());
 
-            Map<String, Object> parsed = nlp.parse(req.message());
-            String intent = (String) parsed.getOrDefault("intent", "help");
-            @SuppressWarnings("unchecked") Map<String, String> initialEntities = (Map<String, String>) parsed.getOrDefault("entities", Map.of());
+            // Agentic mode: allow LLM to call tools and directly perform CRUD/search
+            if (agentic != null && agentic.isEnabled()) {
+                var ar = agentic.tryRoute(req.message(), auth);
+                if (ar.isPresent() && ar.get().handled) {
+                    var r = ar.get();
+                    history.append(userEmail, "bot", r.reply);
+                    return ResponseEntity.ok(new ChatResponse(r.reply, r.items, r.filters));
+                }
+            }
+
+            // LLM-first: derive intent/object/entities using the LLM service; seed with rawText
+            Map<String, String> llmSeed = new HashMap<>();
+            llmSeed.put("rawText", req.message());
+            Map<String, String> initialEntities = llmService.extractQueryEntities(req.message(), llmSeed);
+            String intent = Optional.ofNullable(initialEntities.get("intent")).orElse("help");
+            // Normalize common aliases
             initialEntities.putIfAbsent("rawText", req.message());
             if (initialEntities.containsKey("recipient") && !initialEntities.containsKey("recipientName")) {
                 initialEntities.put("recipientName", initialEntities.get("recipient"));
@@ -60,7 +79,7 @@ public class ChatbotController {
             // If user explicitly issues approve/reject while a create is pending, cancel the pending flow and handle approval.
             if (pending != null && ("approve".equalsIgnoreCase(intent) || "reject".equalsIgnoreCase(intent))) {
                 history.setPendingCreate(userEmail, null);
-                ChatResponse resp = handleIntent(intent, initialEntities, auth, userEmail);
+                ChatResponse resp = handleIntent(intent, initialEntities, auth);
                 history.append(userEmail, "bot", resp.reply());
                 return ResponseEntity.ok(resp);
             }
@@ -119,8 +138,7 @@ public class ChatbotController {
             }
 
             Map<String, String> entities = new HashMap<>(initialEntities);
-            String object = entities.getOrDefault("object", "recognitions");
-            ChatResponse resp = handleIntent(intent, entities, auth, userEmail);
+            ChatResponse resp = handleIntent(intent, entities, auth);
             history.append(userEmail, "bot", resp.reply());
             return ResponseEntity.ok(resp);
         } catch (Exception e) {
@@ -164,15 +182,54 @@ public class ChatbotController {
         }
     }
 
-    private ChatResponse handleIntent(String intent, Map<String, String> e, Authentication auth, String userEmail) {
-        // Employee CRUD routing if explicitly targeted
+    private ChatResponse handleIntent(String intent, Map<String, String> e, Authentication auth) {
         String object = e.get("object");
         String action = e.get("action");
+        // Employee CRUD
         if ("employees".equalsIgnoreCase(object)) {
             if ("create".equalsIgnoreCase(action)) return createEmployeeViaChat(e, auth);
             if ("update".equalsIgnoreCase(action) || "edit".equalsIgnoreCase(action) || "promote".equalsIgnoreCase(action) || "demote".equalsIgnoreCase(action)) return updateEmployeeViaChat(e, auth);
             if ("delete".equalsIgnoreCase(action) || "remove".equalsIgnoreCase(action)) return deleteEmployeeViaChat(e, auth);
         }
+        // Recognition CRUD and workflow
+        if ("recognitions".equalsIgnoreCase(object)) {
+            switch (intent) {
+                case "create":
+                    // Use LLM extraction and createService
+                    try {
+                        org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(e.getOrDefault("rawText", ""), e, null);
+                        if (result.complete) {
+                            String reply = createService.create(result.fields, auth);
+                            return new ChatResponse(reply, List.of(), result.fields);
+                        } else {
+                            return new ChatResponse(result.followupPrompt, List.of(), result.fields);
+                        }
+                    } catch (Exception ex) {
+                        return new ChatResponse("Failed to create recognition: " + ex.getMessage(), List.of(), e);
+                    }
+                case "update":
+                    return updateRecognitionViaChat(e, auth);
+                case "delete":
+                    return deleteRecognitionViaChat(e, auth);
+                case "show":
+                case "search":
+                    // LLM-assisted parsing for object/filters
+                    try {
+                        Map<String, String> llm = llmService.extractQueryEntities(e.getOrDefault("rawText", ""), e);
+                        if (llm != null && !llm.isEmpty()) {
+                            e.putAll(llm);
+                        }
+                    } catch (Exception ignore) { }
+                    return buildShowReply(e);
+                case "approve":
+                    return new ChatResponse(approveReply(e, auth), List.of(), e);
+                case "reject":
+                    return new ChatResponse(rejectReply(e, auth), List.of(), e);
+                default:
+                    return new ChatResponse("Hi! Try queries like: 'Show all pending recognitions', 'Create a recognition for John', 'Update recognition 123', 'Delete recognition 123', 'Approve recognition 123'.", List.of(), e);
+            }
+        }
+        // Fallback for ambiguous or help queries
         switch (intent) {
             case "show":
             case "search":
@@ -183,7 +240,6 @@ public class ChatbotController {
                         e.putAll(llm);
                     }
                 } catch (Exception ignore) { }
-                // Decide whether to show employees or recognitions; enrich filters from raw text for robustness
                 if ("employees".equalsIgnoreCase(e.get("object")) || Optional.ofNullable(e.get("rawText")).orElse("").toLowerCase(java.util.Locale.ROOT).matches(".*\\b(employees|team\\s*lead|teamlead|manager|managers)\\b.*")) {
                     if (!"employees".equalsIgnoreCase(e.get("object"))) e.put("object", "employees");
                     enrichEmployeeFilters(e);
@@ -201,6 +257,7 @@ public class ChatbotController {
         }
     }
 
+
     // Minimal employee create from chat (expects: firstName, lastName, email, role?)
     private ChatResponse createEmployeeViaChat(Map<String,String> e, Authentication auth) {
         try {
@@ -213,7 +270,7 @@ public class ChatbotController {
             if (e.get("managerId") != null) req.managerId = Long.parseLong(e.get("managerId"));
             // Delegate to controller constraints by using repository directly with auth checks similar to EmployeeController
             // Here we mirror the same checks
-            String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+            String role = auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("");
             org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
             if ("ROLE_TEAMLEAD".equals(role)) {
                 if (actor == null) return new ChatResponse("You are not allowed to create employees.", List.of(), e);
@@ -253,7 +310,7 @@ public class ChatbotController {
         Optional<org.example.model.Employee> opt = employeeRepository.findById(Long.parseLong(idStr));
         if (opt.isEmpty()) return new ChatResponse("Employee not found.", List.of(), e);
         org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
-        String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        String role = auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("");
         org.example.model.Employee target = opt.get();
         if ("ROLE_TEAMLEAD".equals(role)) {
             if (actor == null || target.getManagerId() == null || !target.getManagerId().equals(actor.getId()))
@@ -279,7 +336,7 @@ public class ChatbotController {
         Optional<org.example.model.Employee> opt = employeeRepository.findById(Long.parseLong(idStr));
         if (opt.isEmpty()) return new ChatResponse("Employee not found.", List.of(), e);
         org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
-        String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        String role = auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("");
         org.example.model.Employee target = opt.get();
         if ("ROLE_TEAMLEAD".equals(role)) {
             if (actor == null || target.getManagerId() == null || !target.getManagerId().equals(actor.getId()))
@@ -290,6 +347,116 @@ public class ChatbotController {
         }
         employeeRepository.deleteById(target.getId());
         return new ChatResponse("Employee deleted.", List.of(Map.of("id", target.getId())), e);
+    }
+
+    @Transactional
+    ChatResponse updateRecognitionViaChat(Map<String, String> e, Authentication auth) {
+        log.info("[Chatbot] Incoming update map: {}", e);
+        // Always try to extract id from both fields and rawText
+        String idStr = e.get("id");
+        if (idStr == null || idStr.isBlank()) {
+            idStr = extractFirstNumber(e.getOrDefault("rawText", ""));
+            if (idStr != null) e.put("id", idStr);
+        }
+        if (idStr == null || idStr.isBlank()) return new ChatResponse("Please specify which recognition to update (by id).", List.of(), e);
+        Optional<org.example.model.Recognition> opt = recognitionRepository.findByIdWithRelations(Long.parseLong(idStr));
+        if (opt.isEmpty()) return new ChatResponse("Recognition not found.", List.of(), e);
+        org.example.model.Recognition r = opt.get();
+        log.info("[Chatbot] Before update: {}", r);
+        if (e.containsKey("category")) r.setCategory(e.get("category"));
+        if (e.containsKey("level")) r.setLevel(e.get("level"));
+        // Robust message extraction
+        String newMessage = e.get("message");
+        if (newMessage == null || newMessage.isBlank()) newMessage = e.get("newMessage");
+        if (newMessage == null || newMessage.isBlank()) newMessage = e.get("text");
+        if ((newMessage == null || newMessage.isBlank()) && e.containsKey("rawText")) {
+            String rawText = e.get("rawText");
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:message to|as|to|:)\\s*\\\"([^\"]+)\\\"|(?:message to|as|to|:)\\s*([^,]+)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(rawText);
+            if (m.find()) {
+                newMessage = m.group(1) != null ? m.group(1) : m.group(2);
+            }
+        }
+        if (newMessage != null && !newMessage.isBlank()) r.setMessage(newMessage.trim());
+        if (e.containsKey("sentAt")) try { r.setSentAt(java.time.Instant.parse(e.get("sentAt"))); } catch (Exception ignore) {}
+        if (e.containsKey("recognitionType")) {
+            String typeName = e.get("recognitionType");
+            List<org.example.model.RecognitionType> types = recognitionTypeRepository.findByTypeNameContainingIgnoreCase(typeName);
+            if (!types.isEmpty()) r.setRecognitionType(types.get(0));
+        }
+        // Points logic
+        String typeName = r.getRecognitionType() != null ? r.getRecognitionType().getTypeName() : null;
+        String level = r.getLevel();
+        if (typeName != null) {
+            if (typeName.equalsIgnoreCase("ecard")) {
+                r.setAwardPoints(0);
+            } else if (typeName.equalsIgnoreCase("ecard_with_points")) {
+                Integer pts = null;
+                try { pts = Integer.parseInt(e.getOrDefault("points", e.getOrDefault("awardPoints", ""))); } catch (Exception ignore) {}
+                if (pts != null && (pts == 5 || pts == 10)) {
+                    r.setAwardPoints(pts);
+                } else {
+                    r.setAwardPoints(5); // default to 5 if not valid
+                }
+            } else if (typeName.equalsIgnoreCase("award")) {
+                if (level != null) {
+                    switch (level.toLowerCase()) {
+                        case "bronze" -> r.setAwardPoints(20);
+                        case "silver" -> r.setAwardPoints(25);
+                        case "gold" -> r.setAwardPoints(30);
+                        default -> r.setAwardPoints(0);
+                    }
+                } else {
+                    r.setAwardPoints(0);
+                }
+            }
+        }
+        // Status and rejection reason logic
+        if (e.containsKey("approvalStatus")) {
+            String newStatus = e.get("approvalStatus");
+            r.setApprovalStatus(newStatus);
+            if (!"REJECTED".equalsIgnoreCase(newStatus)) {
+                r.setRejectionReason(null);
+            } else {
+                r.setRejectionReason(e.getOrDefault("rejectionReason", null));
+            }
+        }
+        recognitionRepository.save(r);
+        recognitionRepository.flush();
+        log.info("[Chatbot] After update: {}", r);
+        // Reload with relations and map to response
+        org.example.model.Recognition reloaded = recognitionRepository.findByIdWithRelations(r.getId()).orElse(r);
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", reloaded.getId());
+        item.put("uuid", reloaded.getUuid());
+        item.put("category", reloaded.getCategory());
+        item.put("level", reloaded.getLevel());
+        item.put("message", reloaded.getMessage());
+        item.put("awardPoints", reloaded.getAwardPoints());
+        item.put("approvalStatus", reloaded.getApprovalStatus());
+        item.put("rejectionReason", reloaded.getRejectionReason());
+        item.put("sentAt", reloaded.getSentAt());
+        item.put("createdAt", reloaded.getCreatedAt());
+        item.put("recognitionType", reloaded.getRecognitionType() != null ? reloaded.getRecognitionType().getTypeName() : null);
+        item.put("recipient", reloaded.getRecipient() != null ? reloaded.getRecipient().getFirstName() + " " + reloaded.getRecipient().getLastName() : null);
+        item.put("recipientId", reloaded.getRecipientId());
+        item.put("sender", reloaded.getSender() != null ? reloaded.getSender().getFirstName() + " " + reloaded.getSender().getLastName() : null);
+        item.put("senderId", reloaded.getSenderId());
+        return new ChatResponse("Recognition updated.", List.of(item), e);
+    }
+
+    private ChatResponse deleteRecognitionViaChat(Map<String, String> e, Authentication auth) {
+        // Always try to extract id from both fields and rawText
+        String idStr = e.get("id");
+        if (idStr == null || idStr.isBlank()) {
+            idStr = extractFirstNumber(e.getOrDefault("rawText", ""));
+            if (idStr != null) e.put("id", idStr);
+        }
+        if (idStr == null || idStr.isBlank()) return new ChatResponse("Please specify which recognition to delete (by id).", List.of(), e);
+        Optional<org.example.model.Recognition> opt = recognitionRepository.findByIdWithRelations(Long.parseLong(idStr));
+        if (opt.isEmpty()) return new ChatResponse("Recognition not found.", List.of(), e);
+        org.example.model.Recognition r = opt.get();
+        recognitionRepository.deleteById(r.getId());
+        return new ChatResponse("Recognition deleted.", List.of(Map.of("id", r.getId())), e);
     }
 
     private String extractFirstNumber(String text) {
@@ -529,8 +696,7 @@ public class ChatbotController {
         if (!e.containsKey("id")) return "Please specify recognition id to approve, e.g., 'Approve recognition 123'.";
         try {
             Long id = Long.parseLong(e.get("id"));
-            String result = approvalService.approveById(id);
-            return result;
+            return approvalService.approveById(id);
         } catch (NumberFormatException ex) {
             return "The provided id is not a valid number.";
         }
@@ -547,8 +713,7 @@ public class ChatbotController {
         if (reason.isEmpty()) reason = "Rejected via chatbot";
         try {
             Long id = Long.parseLong(e.get("id"));
-            String result = approvalService.rejectById(id, reason);
-            return result;
+            return approvalService.rejectById(id, reason);
         } catch (NumberFormatException ex) {
             return "The provided id is not a valid number.";
         }

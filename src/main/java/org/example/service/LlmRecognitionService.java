@@ -32,6 +32,10 @@ public class LlmRecognitionService {
     @Value("${spring.ai.openai.chat.options.model}")
     private String openAiModel;
 
+    // New: feature flag to control hybrid (NLP + heuristics) vs LLM-first behavior
+    @Value("${springai.chatbot.hybrid:false}")
+    private boolean hybridMode;
+
     private final RestClient restClient = RestClient.create();
 
     public static class LlmExtractionResult {
@@ -56,57 +60,54 @@ public class LlmRecognitionService {
     }
 
     public LlmExtractionResult extract(String userInput, Map<String, String> knownEntities, String conversationSummary) {
-        Map<String, Object> nlpParsed = nlpService.parse(userInput);
-        @SuppressWarnings("unchecked") Map<String, String> nlpEntities = (Map<String, String>) nlpParsed.getOrDefault("entities", Map.of());
-
         Map<String, String> merged = new HashMap<>();
         if (knownEntities != null) merged.putAll(knownEntities);
-        merged.putAll(nlpEntities);
-
-        // Heuristic population for common patterns before calling the LLM
-        applyHeuristics(userInput, merged);
-        List<String> missingNow = computeMissingFields(merged);
-        if (missingNow.isEmpty()) {
-            return new LlmExtractionResult(merged, List.of(), true, null);
+        if (userInput != null && !userInput.isBlank()) merged.putIfAbsent("rawText", userInput);
+        if (hybridMode) {
+            Map<String, Object> nlpParsed = nlpService.parse(userInput);
+            @SuppressWarnings("unchecked") Map<String, String> nlpEntities = (Map<String, String>) nlpParsed.getOrDefault("entities", Map.of());
+            merged.putAll(nlpEntities);
+            applyHeuristics(userInput, merged);
         }
-
         String prompt = buildPrompt(userInput, merged, conversationSummary);
+        log.info("[LLM] Calling Groq LLM with prompt: {}", prompt.length() > 300 ? prompt.substring(0, 300) + "..." : prompt);
         String rawResponse = callGroqDirect(prompt);
-
-        // IMPORTANT: Do not fallback to Spring AI OpenAiChatClient here to avoid strict Usage mapping issues with Groq
         if (rawResponse == null || rawResponse.isBlank()) {
-            log.warn("Groq direct call returned no content; proceeding with heuristics-only result");
+            log.warn("[LLM] Groq direct call returned no content; using fallback rules");
             List<String> stillMissing = computeMissingFields(merged);
             return new LlmExtractionResult(merged, stillMissing, stillMissing.isEmpty(), stillMissing.isEmpty() ? null : buildFollowupPrompt(stillMissing));
         }
-
+        log.info("[LLM] Groq LLM raw response: {}", rawResponse.length() > 400 ? rawResponse.substring(0, 400) + "..." : rawResponse);
         ExtractionPayload payload = parseStructuredResponse(rawResponse);
         merged.putAll(payload.fields);
-
-        List<String> missingFields = payload.missing.isEmpty() ? computeMissingFields(merged) : payload.missing;
+        List<String> missingFields = payload.missing;
         boolean complete = missingFields.isEmpty();
         String followup = complete ? null : (payload.followupPrompt != null ? payload.followupPrompt : buildFollowupPrompt(missingFields));
-
+        log.info("[LLM] Extraction result: fields={}, missing={}, complete={}, followupPrompt={}", merged, missingFields, complete, followup);
         return new LlmExtractionResult(merged, missingFields, complete, followup);
     }
 
     /**
      * Extracts high-level query intent/object and filters from free text using a lightweight LLM prompt
-     * with NLP fallback. Returns a flat map of entities (object, action, status, managerName, managerSelf,
+     * with optional NLP fallback. Returns a flat map of entities (object, action, status, managerName, managerSelf,
      * roleFilter, everyone, scope, senderSelf, recipientSelf, senderEmail, recipientEmail, senderName, recipientName, id, rawText).
      */
     public Map<String, String> extractQueryEntities(String userInput, Map<String, String> knownEntities) {
-        Map<String, Object> nlpParsed = nlpService.parse(userInput);
-        @SuppressWarnings("unchecked") Map<String, String> nlpEntities = (Map<String, String>) nlpParsed.getOrDefault("entities", Map.of());
         Map<String, String> merged = new HashMap<>();
         if (knownEntities != null) merged.putAll(knownEntities);
-        merged.putAll(nlpEntities);
-        merged.putIfAbsent("rawText", userInput);
+        // Always include raw text for downstream enrichment logic
+        if (userInput != null && !userInput.isBlank()) merged.putIfAbsent("rawText", userInput);
+
+        if (hybridMode) {
+            Map<String, Object> nlpParsed = nlpService.parse(userInput);
+            @SuppressWarnings("unchecked") Map<String, String> nlpEntities = (Map<String, String>) nlpParsed.getOrDefault("entities", Map.of());
+            merged.putAll(nlpEntities);
+        }
 
         String prompt = buildQueryPrompt(userInput, merged);
         String raw = callGroqDirect(prompt);
         if (raw == null || raw.isBlank()) {
-            return merged; // fallback to NLP output only
+            return merged; // fallback to what we have (knownEntities and possibly NLP)
         }
         // Reuse the structured response parser; we only care about the 'fields' object
         ExtractionPayload payload = parseStructuredResponse(raw);
@@ -188,7 +189,7 @@ public class LlmRecognitionService {
         }
         // Recipient extraction fallback: "to <name>"
         if (!hasText(e.get("recipient"))) {
-            Matcher mr = Pattern.compile("(?i)\\bto\\s+([A-Za-z][A-Za-z .'-]+)").matcher(text);
+            Matcher mr = Pattern.compile("(?i)\\bto\\s+([A-Za-z][A-ZaZ .'-]+)").matcher(text);
             if (mr.find()) {
                 e.put("recipient", mr.group(1).trim());
             }
@@ -222,14 +223,46 @@ public class LlmRecognitionService {
     }
 
     private String buildPrompt(String userInput, Map<String, String> merged, String conversationSummary) {
-        return "You are a helpful assistant that gathers data to create employee recognitions.\n" +
-                "Extract the recognition fields from the user message and return JSON like:\n" +
-                "{\n  \"fields\": { \"type\": \"Award\", ... },\n  \"missing\": [\"points\", ...],\n  \"followup_prompt\": \"Sentence asking for all missing info at once\"\n}." +
-                "Include 'level' only when type=award.\n" +
-                "Ask for all missing data in one concise sentence.\n" +
-                (conversationSummary != null && !conversationSummary.isBlank() ? "Context so far: " + conversationSummary + "\n" : "") +
-                "Known fields: " + merged + "\n" +
-                "User request: " + userInput;
+        String object = merged.getOrDefault("object", "");
+        String type = merged.getOrDefault("type", "");
+        String intent = merged.getOrDefault("intent", "");
+        StringBuilder prompt = new StringBuilder();
+        prompt.append("You are an assistant for an employee recognition system.\n");
+        prompt.append("Extract all required fields from the user's message and return strict JSON in this format:\n");
+        prompt.append("{\n  \"fields\": { ... },\n  \"missing\": [ ... ],\n  \"followup_prompt\": \"...\"\n}\n");
+        boolean isRecognition = object.equalsIgnoreCase("recognitions") || type.equalsIgnoreCase("award") || type.equalsIgnoreCase("ecard") || type.equalsIgnoreCase("kudos") || userInput.toLowerCase().contains("recognition") || userInput.toLowerCase().contains("award") || userInput.toLowerCase().contains("ecard") || userInput.toLowerCase().contains("kudos");
+        if (isRecognition) {
+            prompt.append("Recognition CRUD rules:\n");
+            prompt.append("- For create recognition: require type, category, recipient, message. If type=award, require level (points is derived from level). If type=ecard or kudos, require points (do NOT require level).\n");
+            prompt.append("- For update recognition: require id, and any fields to update (type, level, category, recipient, message, points).\n");
+            prompt.append("- For delete recognition: require id.\n");
+            prompt.append("- For list/search recognitions: extract filters such as type, category, recipient, status, date, level, points, sender, etc.\n");
+            prompt.append("- For bulk actions: allow multiple ids or filter-based deletes/updates.\n");
+            prompt.append("- Always extract the intent (create, update, delete, show, search) and object (recognitions).\n");
+            prompt.append("- Only ask for missing fields required for the specific operation.\n");
+            prompt.append("- If all required fields are present, set missing to [] and followup_prompt to null.\n");
+            prompt.append("- Do not ask for irrelevant fields.\n");
+        } else {
+            // fallback: include both if ambiguous
+            prompt.append("Recognition CRUD rules:\n");
+            prompt.append("- For create recognition: require type, category, recipient, message. If type=award, require level (points is derived from level). If type=ecard or kudos, require points (do NOT require level).\n");
+            prompt.append("- For update recognition: require id, and any fields to update (type, level, category, recipient, message, points).\n");
+            prompt.append("- For delete recognition: require id.\n");
+            prompt.append("- For list/search recognitions: extract filters such as type, category, recipient, status, date, level, points, sender, etc.\n");
+            prompt.append("- For bulk actions: allow multiple ids or filter-based deletes/updates.\n");
+            prompt.append("- Always extract the intent (create, update, delete, show, search) and object (recognitions).\n");
+            prompt.append("- Only ask for missing fields required for the specific operation.\n");
+            prompt.append("- If all required fields are present, set missing to [] and followup_prompt to null.\n");
+            prompt.append("- Do not ask for irrelevant fields.\n");
+        }
+        prompt.append("General rules:\n");
+        prompt.append("- Return only strict JSON as specified.\n");
+        if (conversationSummary != null && !conversationSummary.isBlank()) {
+            prompt.append("Context so far: ").append(conversationSummary).append("\n");
+        }
+        prompt.append("Known fields: ").append(merged).append("\n");
+        prompt.append("User request: ").append(userInput);
+        return prompt.toString();
     }
 
     private String callGroqDirect(String prompt) {
@@ -259,6 +292,7 @@ public class LlmRecognitionService {
             messages.add(Map.of("role", "user", "content", prompt));
             req.put("messages", messages);
 
+            log.info("[LLM] Sending POST to Groq: url={}, model={}", url, openAiModel);
             String response = restClient.post()
                     .uri(url)
                     .contentType(MediaType.APPLICATION_JSON)
@@ -267,7 +301,7 @@ public class LlmRecognitionService {
                     .body(req)
                     .retrieve()
                     .body(String.class);
-
+            log.info("[LLM] Groq HTTP response: {}", response == null ? "<null>" : (response.length() > 400 ? response.substring(0, 400) + "..." : response));
             if (response == null || response.isBlank()) return null;
             JsonNode root = objectMapper.readTree(response);
             JsonNode choices = root.path("choices");
@@ -280,7 +314,7 @@ public class LlmRecognitionService {
             // Fallback content
             return response;
         } catch (Exception e) {
-            log.warn("Groq direct call failed: {}", e.getMessage());
+            log.warn("[LLM] Groq direct call failed: {}", e.getMessage());
             return null;
         }
     }
@@ -331,16 +365,11 @@ public class LlmRecognitionService {
         }
     }
 
+    // Minimize backend rules: rely on LLM for missing fields, but keep minimal validation for safety
     private List<String> computeMissingFields(Map<String, String> merged) {
+        // Only check for obviously missing type, recipient, or message as a last resort
         List<String> required = new ArrayList<>();
         required.add("type");
-        String type = merged.getOrDefault("type", "");
-        if ("award".equalsIgnoreCase(type)) required.add("level");
-        required.add("category");
-        // For awards, points are derived from level; don't force user to provide
-        if (!"award".equalsIgnoreCase(type)) {
-            required.add("points");
-        }
         required.add("recipient");
         required.add("message");
         List<String> missing = new ArrayList<>();

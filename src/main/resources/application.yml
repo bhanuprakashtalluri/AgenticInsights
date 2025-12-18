@@ -74,3 +74,9 @@ springai:
       url: jdbc:postgresql://localhost:5432/recognitions
       username: postgres
       password: rmkec
+  chatbot:
+    # LLM-first parsing (no NLP/regex merge unless set to true)
+    hybrid: false
+    agentic:
+      # Keep tool/function-calling off by default; enable to let the LLM directly call CRUD/search tools
+      enabled: false
