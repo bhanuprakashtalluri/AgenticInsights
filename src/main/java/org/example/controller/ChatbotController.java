@@ -4,6 +4,8 @@ import org.example.service.ChatHistoryService;
 import org.example.service.CreateRecognitionService;
 import org.example.service.LlmRecognitionService;
 import org.example.repository.EmployeeRepository;
+import org.example.model.RecognitionType;
+import org.example.repository.RecognitionTypeRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
@@ -22,12 +24,14 @@ public class ChatbotController {
     private final CreateRecognitionService createService;
     private final LlmRecognitionService llmService;
     private final EmployeeRepository employeeRepository;
+    private final RecognitionTypeRepository recognitionTypeRepository;
 
-    public ChatbotController(ChatHistoryService history, CreateRecognitionService createService, LlmRecognitionService llmService, EmployeeRepository employeeRepository) {
+    public ChatbotController(ChatHistoryService history, CreateRecognitionService createService, LlmRecognitionService llmService, EmployeeRepository employeeRepository, RecognitionTypeRepository recognitionTypeRepository) {
         this.history = history;
         this.createService = createService;
         this.llmService = llmService;
         this.employeeRepository = employeeRepository;
+        this.recognitionTypeRepository = recognitionTypeRepository;
     }
 
     public record ChatRequest(String message) {}
@@ -519,7 +523,7 @@ public class ChatbotController {
                         return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
                     }
                 } else if (role.toUpperCase().contains("ADMIN")) {
-                    // TODO: Implement logic for ADMIN role
+                    // ADMIN: no-op for now
                 } else {
                     String msg = "You are not allowed to update this employee.";
                     history.append(userEmail, "bot", msg);
@@ -547,6 +551,86 @@ public class ChatbotController {
                 return ResponseEntity.ok(new ChatResponse(msg, List.of(item), entities));
             }
             // --- End: Employee promote/demote intent ---
+
+            // --- Begin: Recognition Type CRED intent ---
+            if (("recognition_types".equalsIgnoreCase(initialEntities.get("object")) || "recognition_type".equalsIgnoreCase(initialEntities.get("object")))) {
+                String credIntent = Optional.ofNullable(initialEntities.get("intent")).orElse("");
+                String typeName = initialEntities.getOrDefault("typeName", null);
+                String idStr = initialEntities.getOrDefault("id", null);
+                java.util.UUID uuid = null;
+                Long id = null;
+                if (idStr != null && !idStr.isBlank()) {
+                    try { id = Long.parseLong(idStr); } catch (Exception ignore) {}
+                    try { uuid = java.util.UUID.fromString(idStr); } catch (Exception ignore) {}
+                }
+                // --- ENFORCE MANAGER/ADMIN ONLY ---
+                String role = (auth != null && auth.getAuthorities() != null)
+                    ? auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("")
+                    : "";
+                if (!(role.toUpperCase().contains("MANAGER") || role.toUpperCase().contains("ADMIN"))) {
+                    String msg = "Only managers can perform this operation on recognition types.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), initialEntities));
+                }
+                if ("create".equalsIgnoreCase(credIntent)) {
+                    if (typeName == null || typeName.isBlank()) {
+                        String msg = "Please provide the type name to create a recognition type.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), initialEntities));
+                    }
+                    RecognitionType t = new RecognitionType();
+                    t.setTypeName(typeName);
+                    t.setCreatedAt(java.time.Instant.now());
+                    RecognitionType saved = recognitionTypeRepository.save(t);
+                    String msg = "Recognition type created: " + saved.getTypeName();
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(Map.of("id", saved.getId(), "typeName", saved.getTypeName())), initialEntities));
+                } else if ("update".equalsIgnoreCase(credIntent)) {
+                    Optional<RecognitionType> opt = Optional.empty();
+                    if (id != null) opt = recognitionTypeRepository.findById(id);
+                    else if (uuid != null) opt = recognitionTypeRepository.findByUuid(uuid);
+                    if (opt.isEmpty()) {
+                        String msg = "Recognition type not found for update.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), initialEntities));
+                    }
+                    RecognitionType t = opt.get();
+                    if (typeName != null && !typeName.isBlank()) t.setTypeName(typeName);
+                    recognitionTypeRepository.save(t);
+                    String msg = "Recognition type updated: " + t.getTypeName();
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(Map.of("id", t.getId(), "typeName", t.getTypeName())), initialEntities));
+                } else if ("delete".equalsIgnoreCase(credIntent)) {
+                    Optional<RecognitionType> opt = Optional.empty();
+                    if (id != null) opt = recognitionTypeRepository.findById(id);
+                    else if (uuid != null) opt = recognitionTypeRepository.findByUuid(uuid);
+                    if (opt.isEmpty()) {
+                        String msg = "Recognition type not found for delete.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), initialEntities));
+                    }
+                    recognitionTypeRepository.deleteById(opt.get().getId());
+                    String msg = "Recognition type deleted.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), initialEntities));
+                } else if ("list".equalsIgnoreCase(credIntent) || "show".equalsIgnoreCase(credIntent)) {
+                    List<RecognitionType> types = recognitionTypeRepository.findAll();
+                    if (types.isEmpty()) {
+                        String msg = "No recognition types found.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), initialEntities));
+                    }
+                    StringBuilder msg = new StringBuilder("Recognition types (" + types.size() + "):\n");
+                    List<Map<String, Object>> items = new ArrayList<>();
+                    for (RecognitionType t : types) {
+                        msg.append("#").append(t.getId()).append(" • ").append(t.getTypeName() != null ? t.getTypeName() : "-").append("\n");
+                        items.add(Map.of("id", t.getId(), "typeName", t.getTypeName()));
+                    }
+                    history.append(userEmail, "bot", msg.toString());
+                    return ResponseEntity.ok(new ChatResponse(msg.toString(), items, initialEntities));
+                }
+            }
+            // --- End: Recognition Type CRED intent ---
 
             // Default: handle unrecognized intent with help prompt
             String helpPrompt = "I'm sorry, I didn't quite understand that. You can ask me to create an employee or recognition, or ask about history. For example: 'Create employee John Doe', 'Recognize Jane Doe', or 'Show me my history'.";
@@ -616,7 +700,7 @@ public class ChatbotController {
                 if (roleStr != null && roleStr.equalsIgnoreCase("admin"))
                     return new ChatResponse("Managers cannot create admin users.", List.of(), entities);
             } else if ("ROLE_ADMIN".equals(role)) {
-                // TODO: Implement logic for ADMIN role
+                // ADMIN: no-op for now
             }
             org.example.model.Employee emp = new org.example.model.Employee();
             emp.setFirstName(firstName);
@@ -706,12 +790,10 @@ public class ChatbotController {
                 return new ChatResponse("You are not allowed to update this employee.", List.of(), entities);
             }
 
-            // Fix NullPointerException and use method reference for role extraction
             String role = (auth != null && auth.getAuthorities() != null)
                     ? auth.getAuthorities().stream().findFirst().map(GrantedAuthority::getAuthority).orElse("")
                     : "";
 
-            // Removed redundant null check for 'role'
             if (role.toUpperCase().contains("TEAMLEAD")) {
                 if (entities.get("managerId") != null && !entities.get("managerId").equals(String.valueOf(actorId))) {
                     log.info("[Chatbot] Update denied: teamlead {} tried to move employee {} to another manager", actorId, e.getId());
@@ -739,7 +821,7 @@ public class ChatbotController {
                     return new ChatResponse("Managers cannot move employees to another unit.", List.of(), entities);
                 }
             } else if (role.toUpperCase().contains("ADMIN")) {
-                // TODO: Implement logic for ADMIN role
+                // ADMIN: no-op for now
             } else {
                 log.info("[Chatbot] Update denied: role {} is not permitted to update employee {}", role, e.getId());
                 return new ChatResponse("You are not allowed to update this employee.", List.of(), entities);
@@ -799,7 +881,7 @@ public class ChatbotController {
             }
             org.example.model.Employee target = opt.get();
             org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
-            String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+            String role = auth.getAuthorities().stream().findFirst().map(GrantedAuthority::getAuthority).orElse("");
             if (role.toUpperCase().contains("TEAMLEAD")) {
                 if (actor == null || target.getManagerId() == null || !target.getManagerId().equals(actor.getId())) {
                     log.info("[Chatbot] Delete denied: teamlead {} tried to delete employee {}", actor != null ? actor.getId() : null, target.getId());

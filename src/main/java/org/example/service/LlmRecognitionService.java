@@ -134,10 +134,20 @@ public class LlmRecognitionService {
     private void applyHeuristics(String text, Map<String, String> e) {
         if (text == null) return;
         String lower = text.toLowerCase(Locale.ROOT);
-        // Heuristic: intent detection for promote/demote
+        // Heuristic: intent detection for promote/demote and CRED for recognition types
         if (!e.containsKey("intent")) {
             if (lower.contains("promote")) e.put("intent", "promote");
             else if (lower.contains("demote")) e.put("intent", "demote");
+            else if (lower.contains("create")) e.put("intent", "create");
+            else if (lower.contains("update") || lower.contains("edit") || lower.contains("modify")) e.put("intent", "update");
+            else if (lower.contains("delete") || lower.contains("remove")) e.put("intent", "delete");
+            else if (lower.contains("list") || lower.contains("show") || lower.contains("all")) e.put("intent", "list");
+        }
+        // Heuristic: object detection for recognition types
+        if (!e.containsKey("object")) {
+            if (lower.contains("recognition type") || lower.contains("recognition types")) e.put("object", "recognition_types");
+            else if (lower.contains("employee")) e.put("object", "employees");
+            else if (lower.contains("recognition")) e.put("object", "recognitions");
         }
         // Preserve raw text for downstream services (CreateRecognitionService uses rawText)
         e.putIfAbsent("rawText", text);
@@ -410,7 +420,8 @@ public class LlmRecognitionService {
             String o = e.get("object");
             if (o != null) {
                 String l = o.toLowerCase(Locale.ROOT);
-                if (l.contains("employee")) e.put("object", "employees");
+                if (l.contains("recognition_types")) e.put("object", "recognition_types");
+                else if (l.contains("employee")) e.put("object", "employees");
                 else if (l.contains("recognition") || l.contains("award") || l.contains("ecard")) e.put("object", "recognitions");
             }
         }
@@ -419,10 +430,8 @@ public class LlmRecognitionService {
     private String buildQueryPrompt(String userInput, Map<String, String> merged) {
         return "You are a helpful assistant that extracts intent, object, and filters for search/list/approval tasks in an employee recognition system.\n" +
                 "Return ONLY strict JSON with this shape:\n" +
-                "{\n  \"fields\": {\n    \"intent\": \"show|search|approve|reject|create|update|delete|promote|demote\",\n    \"object\": \"employees|recognitions\",\n    \"status\": \"PENDING|APPROVED|REJECTED\",\n    \"everyone\": \"true|false\",\n    \"managerName\": \"Full Name\",\n    \"managerSelf\": \"true|false\",\n    \"roleFilter\": \"teamlead|manager\",\n    \"scope\": \"TEAM|UNIT\",\n    \"senderSelf\": \"true|false\",\n    \"recipientSelf\": \"true|false\",\n    \"senderEmail\": \"string\",\n    \"recipientEmail\": \"string\",\n    \"senderName\": \"string\",\n    \"recipientName\": \"string\",\n    \"id\": \"numeric id if present\"\n  },\n  \"missing\": [],\n  \"followup_prompt\": null\n}\n" +
-                "Guidance: infer object 'employees' when user mentions employees/team leads/managers.\n" +
-                "Infer manager filter from phrases like 'under <name>' or 'under me'.\n" +
-                "Infer roleFilter from 'teamleads' or 'managers'.\n" +
+                "{\n  \"fields\": {\n    \"intent\": \"show|search|approve|reject|create|update|delete|promote|demote|list\",\n    \"object\": \"employees|recognitions|recognition_types\",\n    \"status\": \"PENDING|APPROVED|REJECTED\",\n    \"everyone\": \"true|false\",\n    \"managerName\": \"Full Name\",\n    \"managerSelf\": \"true|false\",\n    \"roleFilter\": \"teamlead|manager\",\n    \"scope\": \"TEAM|UNIT\",\n    \"senderSelf\": \"true|false\",\n    \"recipientSelf\": \"true|false\",\n    \"senderEmail\": \"string\",\n    \"recipientEmail\": \"string\",\n    \"senderName\": \"string\",\n    \"recipientName\": \"string\",\n    \"id\": \"numeric id if present\",\n    \"typeName\": \"string\"\n  },\n  \"missing\": [],\n  \"followup_prompt\": null\n}\n" +
+                "Guidance: infer object 'recognition_types' when user mentions recognition types.\n" +
                 "Known fields (seeded): " + merged + "\n" +
                 "User request: " + userInput;
     }
