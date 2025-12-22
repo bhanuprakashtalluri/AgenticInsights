@@ -134,6 +134,11 @@ public class LlmRecognitionService {
     private void applyHeuristics(String text, Map<String, String> e) {
         if (text == null) return;
         String lower = text.toLowerCase(Locale.ROOT);
+        // Heuristic: intent detection for promote/demote
+        if (!e.containsKey("intent")) {
+            if (lower.contains("promote")) e.put("intent", "promote");
+            else if (lower.contains("demote")) e.put("intent", "demote");
+        }
         // Preserve raw text for downstream services (CreateRecognitionService uses rawText)
         e.putIfAbsent("rawText", text);
         // Type detection
@@ -414,7 +419,7 @@ public class LlmRecognitionService {
     private String buildQueryPrompt(String userInput, Map<String, String> merged) {
         return "You are a helpful assistant that extracts intent, object, and filters for search/list/approval tasks in an employee recognition system.\n" +
                 "Return ONLY strict JSON with this shape:\n" +
-                "{\n  \"fields\": {\n    \"intent\": \"show|search|approve|reject|create|update|delete\",\n    \"object\": \"employees|recognitions\",\n    \"status\": \"PENDING|APPROVED|REJECTED\",\n    \"everyone\": \"true|false\",\n    \"managerName\": \"Full Name\",\n    \"managerSelf\": \"true|false\",\n    \"roleFilter\": \"teamlead|manager\",\n    \"scope\": \"TEAM|UNIT\",\n    \"senderSelf\": \"true|false\",\n    \"recipientSelf\": \"true|false\",\n    \"senderEmail\": \"string\",\n    \"recipientEmail\": \"string\",\n    \"senderName\": \"string\",\n    \"recipientName\": \"string\",\n    \"id\": \"numeric id if present\"\n  },\n  \"missing\": [],\n  \"followup_prompt\": null\n}\n" +
+                "{\n  \"fields\": {\n    \"intent\": \"show|search|approve|reject|create|update|delete|promote|demote\",\n    \"object\": \"employees|recognitions\",\n    \"status\": \"PENDING|APPROVED|REJECTED\",\n    \"everyone\": \"true|false\",\n    \"managerName\": \"Full Name\",\n    \"managerSelf\": \"true|false\",\n    \"roleFilter\": \"teamlead|manager\",\n    \"scope\": \"TEAM|UNIT\",\n    \"senderSelf\": \"true|false\",\n    \"recipientSelf\": \"true|false\",\n    \"senderEmail\": \"string\",\n    \"recipientEmail\": \"string\",\n    \"senderName\": \"string\",\n    \"recipientName\": \"string\",\n    \"id\": \"numeric id if present\"\n  },\n  \"missing\": [],\n  \"followup_prompt\": null\n}\n" +
                 "Guidance: infer object 'employees' when user mentions employees/team leads/managers.\n" +
                 "Infer manager filter from phrases like 'under <name>' or 'under me'.\n" +
                 "Infer roleFilter from 'teamleads' or 'managers'.\n" +

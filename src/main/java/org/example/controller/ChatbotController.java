@@ -2,13 +2,13 @@ package org.example.controller;
 
 import org.example.service.ChatHistoryService;
 import org.example.service.CreateRecognitionService;
-import org.example.service.NLPService;
-import org.example.service.RecognitionApprovalService;
-import org.example.service.RecognitionQueryService;
+import org.example.service.LlmRecognitionService;
+import org.example.repository.EmployeeRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.*;
@@ -20,16 +20,13 @@ public class ChatbotController {
 
     private final ChatHistoryService history;
     private final CreateRecognitionService createService;
-    private final org.example.service.LlmRecognitionService llmService;
-    private final org.example.repository.EmployeeRepository employeeRepository;
+    private final LlmRecognitionService llmService;
+    private final EmployeeRepository employeeRepository;
 
-    public ChatbotController(NLPService nlp, ChatHistoryService history, RecognitionQueryService queryService, CreateRecognitionService createService, org.example.service.LlmRecognitionService llmService, RecognitionApprovalService approvalService, org.example.repository.EmployeeRepository employeeRepository) {
-        // this.nlp = nlp;
+    public ChatbotController(ChatHistoryService history, CreateRecognitionService createService, LlmRecognitionService llmService, EmployeeRepository employeeRepository) {
         this.history = history;
-        // this.queryService = queryService;
         this.createService = createService;
         this.llmService = llmService;
-        // this.approvalService = approvalService;
         this.employeeRepository = employeeRepository;
     }
 
@@ -396,7 +393,7 @@ public class ChatbotController {
                     if (entities.get("message") == null) missing.add("message");
                     if (missing.isEmpty()) {
                         // All required fields present, create recognition
-                        ChatResponse resp = createRecognitionViaChat(entities, auth);
+                        ChatResponse resp = createRecognitionViaChat(entities);
                         history.append(userEmail, "bot", resp.reply());
                         return ResponseEntity.ok(resp);
                     } else {
@@ -417,6 +414,140 @@ public class ChatbotController {
                 history.append(userEmail, "bot", resp.reply());
                 return ResponseEntity.ok(resp);
             }
+            // --- Begin: Employee delete intent ---
+            if ("delete".equalsIgnoreCase(intent)
+                && ("employee".equalsIgnoreCase(initialEntities.get("object"))
+                    || "employees".equalsIgnoreCase(initialEntities.get("object")))) {
+                log.info("[Chatbot] Employee delete intent handling for rawText='{}'", initialEntities.get("rawText"));
+                Map<String,String> entities = new HashMap<>(initialEntities);
+                String raw = Optional.ofNullable(entities.get("rawText")).orElse("");
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("delete\\s+employee\\s+([a-zA-Z. ]+)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(raw);
+                String employeeName;
+                if (m.find()) {
+                    employeeName = m.group(1).trim().replaceAll("\\s+", " ");
+                } else {
+                    employeeName = entities.get("recipientName");
+                }
+                if (employeeName == null || employeeName.isBlank()) {
+                    String msg = "Please specify the employee to delete (e.g., 'delete employee John Doe').";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+                Optional<org.example.model.Employee> empOpt = Optional.empty();
+                String[] parts = employeeName.split(" ");
+                if (parts.length >= 2) {
+                    empOpt = employeeRepository.findByFirstNameAndLastName(parts[0], parts[parts.length - 1]);
+                    log.info("[Chatbot] Lookup employee '{} {}': {}", parts[0], parts[parts.length - 1], empOpt.isPresent() ? "FOUND" : "NOT FOUND");
+                    if (empOpt.isEmpty()) {
+                        String inferredEmail = (parts[0] + "." + parts[parts.length - 1] + "@company.com").toLowerCase();
+                        empOpt = employeeRepository.findByEmail(inferredEmail);
+                        log.info("[Chatbot] Fallback lookup employee by email '{}': {}", inferredEmail, empOpt.isPresent() ? "FOUND" : "NOT FOUND");
+                    }
+                }
+                if (empOpt.isEmpty()) {
+                    String msg = "I couldn't find an employee named '" + employeeName + "'. Please check the name or specify the employee id/email.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+                org.example.model.Employee emp = empOpt.get();
+                entities.put("id", String.valueOf(emp.getId()));
+                if (emp.getEmail() != null) entities.put("email", emp.getEmail());
+                log.info("[Chatbot] Resolved employee for delete: employeeId={}", emp.getId());
+                ChatResponse resp = deleteEmployeeViaChat(entities, auth);
+                history.append(userEmail, "bot", resp.reply());
+                return ResponseEntity.ok(resp);
+            }
+            // --- End: Employee delete intent ---
+
+            // --- Begin: Employee promote/demote intent ---
+            if (("promote".equalsIgnoreCase(intent) || "demote".equalsIgnoreCase(intent))
+                && ("employee".equalsIgnoreCase(initialEntities.get("object"))
+                    || "employees".equalsIgnoreCase(initialEntities.get("object")))) {
+                String action = intent.toLowerCase();
+                log.info("[Chatbot] Employee {} intent handling for rawText='{}'", action, initialEntities.get("rawText"));
+                Map<String,String> entities = new HashMap<>(initialEntities);
+                String raw = Optional.ofNullable(entities.get("rawText")).orElse("");
+                // Accept both 'demote vera baker' and 'demote employee vera baker'
+                java.util.regex.Matcher pm = java.util.regex.Pattern.compile(action+"(?: employee)? ([a-zA-Z. ]+)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(raw);
+                String employeeName = pm.find() ? pm.group(1).trim().replaceAll("\\s+", " ") : entities.get("recipientName");
+                if (employeeName == null || employeeName.isBlank()) {
+                    String msg = "Please specify the employee to " + action + " (e.g., '"+action+" employee John Doe').";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+                Optional<org.example.model.Employee> empOpt = Optional.empty();
+                String[] parts = employeeName.split(" ");
+                if (parts.length >= 2) {
+                    empOpt = employeeRepository.findByFirstNameAndLastName(parts[0], parts[parts.length - 1]);
+                    if (empOpt.isEmpty()) {
+                        String inferredEmail = (parts[0] + "." + parts[parts.length - 1] + "@company.com").toLowerCase();
+                        empOpt = employeeRepository.findByEmail(inferredEmail);
+                    }
+                }
+                if (empOpt.isEmpty()) {
+                    String msg = "I couldn't find an employee named '" + employeeName + "'. Please check the name or specify the employee id/email.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+                org.example.model.Employee target = empOpt.get();
+                org.example.model.Employee actor = auth != null ? employeeRepository.findByEmail(auth.getName()).orElse(null) : null;
+                String role = (auth != null && auth.getAuthorities() != null)
+                    ? auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("")
+                    : "";
+                if (actor == null) {
+                    String msg = "You are not allowed to update this employee.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+                boolean isTeamleadOfTarget = (target.getManagerId() != null && target.getManagerId().equals(actor.getId()));
+                boolean isManagerOfUnit = (actor.getUnitId() != null && actor.getUnitId().equals(target.getUnitId()));
+                List<String> ladder = List.of("employee","teamlead","manager","admin");
+                String currentRole = Optional.ofNullable(target.getRole()).orElse("employee").toLowerCase();
+                int idx = ladder.indexOf(currentRole);
+                int newIdx = "promote".equals(action) ? Math.min(idx+1, ladder.size()-1) : Math.max(idx-1, 0);
+                String newRole = ladder.get(newIdx);
+                if (role.toUpperCase().contains("TEAMLEAD")) {
+                    if (!isTeamleadOfTarget || !( ("promote".equals(action) && currentRole.equals("employee") && newRole.equals("teamlead")) || ("demote".equals(action) && currentRole.equals("teamlead") && newRole.equals("employee")) )) {
+                        String msg = "Teamleads can only promote employees to teamlead or demote teamleads to employee.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                    }
+                } else if (role.toUpperCase().contains("MANAGER")) {
+                    if (!isManagerOfUnit || ("promote".equals(action) && newRole.equals("admin"))) {
+                        String msg = !isManagerOfUnit ? "Managers can only modify roles within their unit." : "Managers cannot promote to admin.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                    }
+                } else if (role.toUpperCase().contains("ADMIN")) {
+                    // TODO: Implement logic for ADMIN role
+                } else {
+                    String msg = "You are not allowed to update this employee.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+                if (newRole.equals(currentRole)) {
+                    String msg = ("promote".equals(action) ? "Already at highest level." : "Already at lowest level.");
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                }
+                log.info("[Chatbot] Before role change: id={}, role={}", target.getId(), target.getRole());
+                target.setRole(newRole);
+                org.example.model.Employee saved = employeeRepository.save(target);
+                log.info("[Chatbot] After role change: id={}, role={}, changedBy={}", saved.getId(), saved.getRole(), actor.getId());
+                Map<String,Object> item = new LinkedHashMap<>();
+                item.put("id", saved.getId());
+                item.put("firstName", saved.getFirstName());
+                item.put("lastName", saved.getLastName());
+                item.put("email", saved.getEmail());
+                item.put("role", saved.getRole());
+                item.put("unitId", saved.getUnitId());
+                item.put("managerId", saved.getManagerId());
+                String msg = ("promote".equals(action) ? "Employee promoted." : "Employee demoted.");
+                history.append(userEmail, "bot", msg);
+                return ResponseEntity.ok(new ChatResponse(msg, List.of(item), entities));
+            }
+            // --- End: Employee promote/demote intent ---
+
             // Default: handle unrecognized intent with help prompt
             String helpPrompt = "I'm sorry, I didn't quite understand that. You can ask me to create an employee or recognition, or ask about history. For example: 'Create employee John Doe', 'Recognize Jane Doe', or 'Show me my history'.";
             return ResponseEntity.ok(new ChatResponse(helpPrompt, List.of(), initialEntities));
@@ -463,8 +594,12 @@ public class ChatbotController {
             }
             java.time.Instant createdAt = java.time.Instant.now();
             if (joiningDate == null) joiningDate = java.time.LocalDate.now();
-            String role = auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("");
-            org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
+            String role = (auth != null && auth.getAuthorities() != null)
+                    ? auth.getAuthorities().stream().findFirst().map(GrantedAuthority::getAuthority).orElse("")
+                    : "";
+            org.example.model.Employee actor = auth != null
+                    ? employeeRepository.findByEmail(auth.getName()).orElse(null)
+                    : null;
             if ("ROLE_TEAMLEAD".equals(role)) {
                 if (actor == null) return new ChatResponse("You are not allowed to create employees.", List.of(), entities);
                 if (managerId == null) managerId = actor.getId();
@@ -480,6 +615,8 @@ public class ChatbotController {
                     return new ChatResponse("Managers can only create employees within their unit.", List.of(), entities);
                 if (roleStr != null && roleStr.equalsIgnoreCase("admin"))
                     return new ChatResponse("Managers cannot create admin users.", List.of(), entities);
+            } else if ("ROLE_ADMIN".equals(role)) {
+                // TODO: Implement logic for ADMIN role
             }
             org.example.model.Employee emp = new org.example.model.Employee();
             emp.setFirstName(firstName);
@@ -509,7 +646,7 @@ public class ChatbotController {
         }
     }
 
-    private ChatResponse createRecognitionViaChat(Map<String, String> entities, Authentication auth) {
+    private ChatResponse createRecognitionViaChat(Map<String, String> entities) {
         // Simplified recognition creation logic for chat
         StringBuilder reply = new StringBuilder("Creating recognition with the following details:");
         entities.forEach((k, v) -> reply.append("\n").append(k).append(": ").append(v));
@@ -517,8 +654,14 @@ public class ChatbotController {
     }
 
     private ChatResponse handleIntent(String intent, Map<String, String> entities, Authentication auth, String userEmail) {
-        // Simplified intent handling logic
-        return new ChatResponse("Handling intent: " + intent, List.of(), entities);
+        // Simplified intent handling logic with additional parameters
+        StringBuilder reply = new StringBuilder("Handling intent: ").append(intent);
+        reply.append("\nUser Email: ").append(userEmail);
+        if (auth != null) {
+            reply.append("\nAuthenticated User: ").append(auth.getName());
+        }
+        entities.forEach((k, v) -> reply.append("\n").append(k).append(": ").append(v));
+        return new ChatResponse(reply.toString(), List.of(), entities);
     }
 
     private ChatResponse updateEmployeeViaChat(Map<String, String> entities, Authentication auth) {
@@ -542,12 +685,11 @@ public class ChatbotController {
                 return new ChatResponse("Employee not found for update.", List.of(), entities);
             }
             org.example.model.Employee e = opt.get();
-            org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
-            String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
-
+            org.example.model.Employee actor = auth != null ? employeeRepository.findByEmail(auth.getName()).orElse(null) : null;
             // Enforce: only manager of employee's unit OR employee's own teamlead (current manager) may update
             if (actor == null) {
-                log.info("[Chatbot] Update denied: no actor record for {} when updating employee {}", auth.getName(), e.getId());
+                log.info("[Chatbot] Update denied: no actor record for {} when updating employee {}",
+                    (auth != null && auth.getName() != null ? auth.getName() : "Unknown"), e.getId());
                 return new ChatResponse("You are not allowed to update this employee.", List.of(), entities);
             }
             Long actorId = actor.getId();
@@ -564,16 +706,18 @@ public class ChatbotController {
                 return new ChatResponse("You are not allowed to update this employee.", List.of(), entities);
             }
 
+            // Fix NullPointerException and use method reference for role extraction
+            String role = (auth != null && auth.getAuthorities() != null)
+                    ? auth.getAuthorities().stream().findFirst().map(GrantedAuthority::getAuthority).orElse("")
+                    : "";
 
-
-            // Additional role-based constraints
+            // Removed redundant null check for 'role'
             if (role.toUpperCase().contains("TEAMLEAD")) {
-                // Teamlead cannot move employee to another manager/unit or promote to manager/admin
                 if (entities.get("managerId") != null && !entities.get("managerId").equals(String.valueOf(actorId))) {
                     log.info("[Chatbot] Update denied: teamlead {} tried to move employee {} to another manager", actorId, e.getId());
                     return new ChatResponse("Teamleads cannot move employees to another manager.", List.of(), entities);
                 }
-                if (entities.get("unitId") != null && actorUnitId != null && !entities.get("unitId").equals(String.valueOf(actorUnitId))) {
+                if (entities.get("unitId") != null && !entities.get("unitId").equals(String.valueOf(actorUnitId))) {
                     log.info("[Chatbot] Update denied: teamlead {} tried to move employee {} to another unit", actorId, e.getId());
                     return new ChatResponse("Teamleads cannot move employees to another unit.", List.of(), entities);
                 }
@@ -582,7 +726,6 @@ public class ChatbotController {
                     return new ChatResponse("Teamleads cannot promote to manager/admin.", List.of(), entities);
                 }
             } else if (role.toUpperCase().contains("MANAGER")) {
-                // Manager can update employees in their unit, but not promote to admin or move to another unit
                 if (!isManagerOfUnit) {
                     log.info("[Chatbot] Update denied: manager {} is not manager of employee {}'s unit", actorId, e.getId());
                     return new ChatResponse("Managers can only update employees within their unit.", List.of(), entities);
@@ -591,12 +734,13 @@ public class ChatbotController {
                     log.info("[Chatbot] Update denied: manager {} tried to promote employee {} to admin", actorId, e.getId());
                     return new ChatResponse("Managers cannot promote to admin.", List.of(), entities);
                 }
-                if (entities.get("unitId") != null && actorUnitId != null && !entities.get("unitId").equals(String.valueOf(actorUnitId))) {
+                if (entities.get("unitId") != null && !entities.get("unitId").equals(String.valueOf(actorUnitId))) {
                     log.info("[Chatbot] Update denied: manager {} tried to move employee {} to another unit", actorId, e.getId());
                     return new ChatResponse("Managers cannot move employees to another unit.", List.of(), entities);
                 }
+            } else if (role.toUpperCase().contains("ADMIN")) {
+                // TODO: Implement logic for ADMIN role
             } else {
-                // Only block other roles (not teamlead or manager)
                 log.info("[Chatbot] Update denied: role {} is not permitted to update employee {}", role, e.getId());
                 return new ChatResponse("You are not allowed to update this employee.", List.of(), entities);
             }
@@ -656,12 +800,12 @@ public class ChatbotController {
             org.example.model.Employee target = opt.get();
             org.example.model.Employee actor = employeeRepository.findByEmail(auth.getName()).orElse(null);
             String role = auth.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
-            if ("ROLE_TEAMLEAD".equals(role)) {
+            if (role.toUpperCase().contains("TEAMLEAD")) {
                 if (actor == null || target.getManagerId() == null || !target.getManagerId().equals(actor.getId())) {
                     log.info("[Chatbot] Delete denied: teamlead {} tried to delete employee {}", actor != null ? actor.getId() : null, target.getId());
                     return new ChatResponse("You are not allowed to delete this employee.", List.of(), entities);
                 }
-            } else if ("ROLE_MANAGER".equals(role)) {
+            } else if (role.toUpperCase().contains("MANAGER")) {
                 if (actor == null || target.getUnitId() == null || !target.getUnitId().equals(actor.getUnitId())) {
                     log.info("[Chatbot] Delete denied: manager {} tried to delete employee {}", actor != null ? actor.getId() : null, target.getId());
                     return new ChatResponse("You are not allowed to delete this employee.", List.of(), entities);
