@@ -3,9 +3,11 @@ package org.example.controller;
 import org.example.service.ChatHistoryService;
 import org.example.service.CreateRecognitionService;
 import org.example.service.LlmRecognitionService;
+import org.example.service.UserService;
 import org.example.repository.EmployeeRepository;
 import org.example.model.RecognitionType;
 import org.example.repository.RecognitionTypeRepository;
+import org.example.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
@@ -25,13 +27,17 @@ public class ChatbotController {
     private final LlmRecognitionService llmService;
     private final EmployeeRepository employeeRepository;
     private final RecognitionTypeRepository recognitionTypeRepository;
+    private final UserRepository userRepository;
+    private final UserService userService;
 
-    public ChatbotController(ChatHistoryService history, CreateRecognitionService createService, LlmRecognitionService llmService, EmployeeRepository employeeRepository, RecognitionTypeRepository recognitionTypeRepository) {
+    public ChatbotController(ChatHistoryService history, CreateRecognitionService createService, LlmRecognitionService llmService, EmployeeRepository employeeRepository, RecognitionTypeRepository recognitionTypeRepository, UserRepository userRepository, UserService userService) {
         this.history = history;
         this.createService = createService;
         this.llmService = llmService;
         this.employeeRepository = employeeRepository;
         this.recognitionTypeRepository = recognitionTypeRepository;
+        this.userRepository = userRepository;
+        this.userService = userService;
     }
 
     public record ChatRequest(String message) {}
@@ -181,39 +187,50 @@ public class ChatbotController {
             if (pending != null && "employee".equals(pending.entities.getOrDefault("pendingType", ""))) {
                 // Resume pending employee creation
                 Map<String, String> fields = new HashMap<>(pending.entities);
-                fields.putIfAbsent("rawText", req.message());
-                // Extract new info from user message
+                // Always use latest follow-up text for inference
+                fields.put("rawText", req.message());
+                // Extract new info from user message (pin intent/object to avoid drift)
+                String pinnedIntent = fields.get("intent");
+                String pinnedObject = fields.get("object");
                 org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(req.message(), fields, null);
                 fields.putAll(result.fields);
+                if (pinnedIntent != null) fields.put("intent", pinnedIntent);
+                if (pinnedObject != null) fields.put("object", pinnedObject);
                 fields.put("pendingType", "employee");
-                // --- Enhancement: Parse name and auto-generate email ---
-                // Fallback: extract name from rawText if firstName/lastName missing
-                if ((fields.get("firstName") == null || fields.get("lastName") == null)) {
-                    String name = fields.getOrDefault("name", "");
-                    if (name.isBlank()) {
-                        // Try to extract from rawText
-                        String raw = fields.getOrDefault("rawText", "");
-                        // Look for 'employee <name>' or 'create ... <name>'
-                        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:employee|create|add)\\s+([A-Z][a-z]+\\s+[A-Z][a-z]+)").matcher(raw);
-                        if (m.find()) {
-                            name = m.group(1);
+                // --- Enhancement: Parse name (lowercase/comma supported) and auto-generate email ---
+                if (fields.get("firstName") == null || fields.get("lastName") == null) {
+                    String raw = Optional.ofNullable(fields.get("rawText")).orElse("").trim();
+                    // Pattern A: "first name is X, last name is Y"
+                    java.util.regex.Matcher mA = java.util.regex.Pattern.compile("(?i)first\s*name\s*(?:is|:)\s*([a-zA-Z]+).*last\s*name\s*(?:is|:)\s*([a-zA-Z]+)").matcher(raw);
+                    if (mA.find()) {
+                        fields.put("firstName", mA.group(1));
+                        fields.put("lastName", mA.group(2));
+                    } else {
+                        // Pattern B: "X, Y" (comma-separated)
+                        java.util.regex.Matcher mB = java.util.regex.Pattern.compile("(?i)^\s*([a-zA-Z]+)\s*,\s*([a-zA-Z]+)\s*$").matcher(raw);
+                        if (mB.find()) {
+                            fields.put("firstName", mB.group(1));
+                            fields.put("lastName", mB.group(2));
                         } else {
-                            // fallback: first two capitalized words
-                            m = java.util.regex.Pattern.compile("([A-Z][a-z]+\\s+[A-Z][a-z]+)").matcher(raw);
-                            if (m.find()) name = m.group(1);
-                        }
-                    }
-                    if (!name.isBlank()) {
-                        String[] parts = name.trim().split("\\s+");
-                        if (parts.length >= 2) {
-                            fields.put("firstName", parts[0]);
-                            fields.put("lastName", parts[parts.length - 1]);
+                            // Pattern C: two words
+                            java.util.regex.Matcher mC = java.util.regex.Pattern.compile("(?i)^\s*([a-zA-Z]+)\s+([a-zA-Z]+)\s*$").matcher(raw);
+                            if (mC.find()) {
+                                fields.put("firstName", mC.group(1));
+                                fields.put("lastName", mC.group(2));
+                            }
                         }
                     }
                 }
                 if (fields.get("email") == null && fields.get("firstName") != null && fields.get("lastName") != null) {
-                    String email = (fields.get("firstName") + "." + fields.get("lastName") + "@company.com").toLowerCase();
-                    fields.put("email", email);
+                    String baseLocal = (fields.get("firstName") + "." + fields.get("lastName")).toLowerCase().replaceAll("\\s+", "");
+                    String domain = "@company.com";
+                    String candidate = baseLocal + domain;
+                    int suffix = 2;
+                    while (employeeRepository.findByEmail(candidate).isPresent() || userRepository.existsByUsername(candidate)) {
+                        candidate = baseLocal + suffix + domain;
+                        suffix++;
+                    }
+                    fields.put("email", candidate);
                 }
                 // --- Fallback extraction for unitId, managerName/managerId, joiningDate ---
                 // Extract unitId from phrases like 'unit 101'
@@ -398,68 +415,160 @@ public class ChatbotController {
                 Map<String, String> entities = new HashMap<>(initialEntities);
                 // --- Begin: Employee create multi-turn flow (initiate) ---
                 if ("employees".equalsIgnoreCase(entities.get("object")) || "employee".equalsIgnoreCase(entities.get("object"))) {
-                    // --- Enhancement: Parse name and auto-generate email ---
-                    // Fallback: extract name from rawText if firstName/lastName missing
+                    // Ask the LLM to extract fields first; pin intent/object to avoid drift
+                    try {
+                        Map<String,String> seeded = new HashMap<>(entities);
+                        seeded.put("object", "employees");
+                        seeded.put("intent", "create");
+                        seeded.putIfAbsent("rawText", req.message());
+                        org.example.service.LlmRecognitionService.LlmExtractionResult llm = llmService.extract(req.message(), seeded, null);
+                        entities.putAll(llm.fields);
+                        entities.put("object", "employees");
+                        entities.put("intent", "create");
+                        entities.putIfAbsent("rawText", req.message());
+                    } catch (Exception ex) {
+                        log.warn("[Chatbot] LLM extract failed during initial employee create; continuing with fallbacks: {}", ex.getMessage());
+                    }
+                    // --- Enhancement: Parse name and auto-generate email (lowercase/comma supported) ---
                     if ((entities.get("firstName") == null || entities.get("lastName") == null)) {
                         String name = entities.getOrDefault("name", "");
-                        if (name.isBlank()) {
-                          // Try to extract from rawText
-                          String raw = entities.getOrDefault("rawText", "");
-                          java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:employee|create|add)\\s+([A-Z][a-z]+\\s+[A-Z][a-z]+)").matcher(raw);
-                          if (m.find()) {
-                            name = m.group(1);
-                          } else {
-                            // fallback: first two capitalized words
-                            m = java.util.regex.Pattern.compile("([A-Z][a-z]+\\s+[A-Z][a-z]+)").matcher(raw);
-                            if (m.find()) name = m.group(1);
-                          }
+                        String raw = entities.getOrDefault("rawText", "");
+                        // Prefer name after 'employee '
+                        String nameSeg = null;
+                        int empIdx = raw.toLowerCase().lastIndexOf("employee ");
+                        if (empIdx >= 0) {
+                            nameSeg = raw.substring(empIdx + "employee ".length());
+                            int cut = nameSeg.toLowerCase().indexOf(" under ");
+                            if (cut >= 0) nameSeg = nameSeg.substring(0, cut);
+                            nameSeg = nameSeg.trim();
                         }
-                        if (!name.isBlank()) {
-                          String[] parts = name.trim().split("\\s+");
-                          if (parts.length >= 2) {
-                            entities.put("firstName", parts[0]);
-                            entities.put("lastName", parts[parts.length - 1]);
-                          }
+                        boolean setFromSeg = false;
+                        if (name.isBlank() && nameSeg != null && !nameSeg.isBlank()) {
+                            if (nameSeg.contains(",")) {
+                                String[] parts = nameSeg.split(",");
+                                if (parts.length >= 2) {
+                                    String fn = parts[0].trim();
+                                    String ln = parts[1].trim();
+                                    if (!fn.isBlank() && !ln.isBlank() && fn.length() > 1) {
+                                        entities.put("firstName", fn);
+                                        entities.put("lastName", ln);
+                                        setFromSeg = true;
+                                    }
+                                }
+                            }
+                            if (!setFromSeg) {
+                                Set<String> stops = Set.of("a","an","the","new");
+                                String[] toks = nameSeg.split("\\s+");
+                                List<String> picked = new ArrayList<>();
+                                for (String t : toks) {
+                                    if (t.isBlank()) continue;
+                                    String tl = t.toLowerCase();
+                                    if (stops.contains(tl)) continue;
+                                    picked.add(t);
+                                    if (picked.size() == 2) break;
+                                }
+                                if (picked.size() == 2 && picked.get(0).length() > 1) {
+                                    entities.put("firstName", picked.get(0));
+                                    entities.put("lastName", picked.get(1));
+                                    setFromSeg = true;
+                                }
+                            }
+                        }
+                        if (!setFromSeg && (entities.get("firstName") == null || entities.get("lastName") == null)) {
+                            if (name.isBlank()) {
+                                java.util.regex.Matcher mEmp = java.util.regex.Pattern.compile("(?i)(?:employee|create|add)\\s+([a-zA-Z]+(?:\\s*,\\s*|\\s+)[a-zA-Z]+)").matcher(raw);
+                                if (mEmp.find()) name = mEmp.group(1);
+                                if (name.isBlank()) {
+                                    java.util.regex.Matcher mB = java.util.regex.Pattern.compile("(?i)^\\s*([a-zA-Z]+)\\s*,\\s*([a-zA-Z]+)\\s*$").matcher(raw);
+                                    if (mB.find()) name = mB.group(1) + "," + mB.group(2);
+                                }
+                                if (name.isBlank()) {
+                                    java.util.regex.Matcher mC = java.util.regex.Pattern.compile("(?i)^\\s*([a-zA-Z]+)\\s+([a-zA-Z]+)\\s*$").matcher(raw);
+                                    if (mC.find()) name = mC.group(1) + " " + mC.group(2);
+                                }
+                            }
+                            if (!name.isBlank()) {
+                                if (name.contains(",")) {
+                                    String[] parts = name.split(",");
+                                    if (parts.length >= 2) {
+                                        entities.put("firstName", parts[0].trim());
+                                        entities.put("lastName", parts[1].trim());
+                                    }
+                                } else {
+                                    String[] parts = name.trim().split("\\s+");
+                                    if (parts.length >= 2) {
+                                        entities.put("firstName", parts[0]);
+                                        entities.put("lastName", parts[parts.length - 1]);
+                                    }
+                                }
+                            }
                         }
                     }
                     if (entities.get("email") == null && entities.get("firstName") != null && entities.get("lastName") != null) {
-                        String email = (entities.get("firstName") + "." + entities.get("lastName") + "@company.com").toLowerCase();
-                        entities.put("email", email);
+                        String baseLocal = (entities.get("firstName") + "." + entities.get("lastName")).toLowerCase().replaceAll("\\s+", "");
+                        String domain = "@company.com";
+                        String candidate = baseLocal + domain;
+                        int suffix = 2;
+                        while (employeeRepository.findByEmail(candidate).isPresent() || userRepository.existsByUsername(candidate)) {
+                            candidate = baseLocal + suffix + domain;
+                            suffix++;
+                        }
+                        entities.put("email", candidate);
                     }
-                    // --- Fallback extraction for unitId, managerName/managerId, joiningDate ---
-                    // Extract unitId from phrases like 'unit 101'
-                    if (entities.get("unitId") == null) {
-                        java.util.regex.Matcher m = java.util.regex.Pattern.compile("unit\\s*(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(entities.getOrDefault("rawText", ""));
-                        if (m.find()) entities.put("unitId", m.group(1));
-                    }
-                    // Extract manager name from 'under <name>'
+                    // Extract manager name from 'under <name>' (allow lowercase and single token)
                     if (entities.get("managerId") == null && entities.get("managerName") == null) {
-                        java.util.regex.Matcher m = java.util.regex.Pattern.compile("under\\s+([A-Z][a-z]+\\s+[A-Z][a-z]+)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(entities.getOrDefault("rawText", ""));
-                        if (m.find()) entities.put("managerName", m.group(1));
+                        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)under\\s+([a-zA-Z]+(?:\\s+[a-zA-Z]+)?)").matcher(entities.getOrDefault("rawText", ""));
+                        if (m.find()) entities.put("managerName", m.group(1).trim());
                     }
-                    // If managerName is present but not managerId, try to resolve managerId by name
+                    // Resolve managerId from managerName
                     if (entities.get("managerId") == null && entities.get("managerName") != null) {
                         String managerName = entities.get("managerName");
                         String[] parts = managerName.trim().split("\\s+");
+                        Optional<org.example.model.Employee> mgr = Optional.empty();
                         if (parts.length >= 2) {
-                            Optional<org.example.model.Employee> mgr = employeeRepository.findByFirstNameAndLastName(parts[0], parts[parts.length - 1]);
+                            mgr = employeeRepository.findByFirstNameAndLastName(parts[0], parts[parts.length - 1]);
                             if (mgr.isEmpty()) {
                                 String inferredEmail = (parts[0] + "." + parts[parts.length - 1] + "@company.com").toLowerCase();
                                 mgr = employeeRepository.findByEmail(inferredEmail);
                             }
-                            mgr.ifPresent(employee -> entities.put("managerId", String.valueOf(employee.getId())));
+                        } else if (parts.length == 1) {
+                            String first = parts[0];
+                            for (org.example.model.Employee cand : employeeRepository.findAll()) {
+                                if (cand.getFirstName() != null && cand.getFirstName().equalsIgnoreCase(first)) {
+                                    String role = Optional.ofNullable(cand.getRole()).orElse("").toLowerCase();
+                                    if (role.contains("manager") || role.contains("teamlead")) { mgr = Optional.of(cand); break; }
+                                }
+                            }
                         }
+                        mgr.ifPresent(employee -> entities.put("managerId", String.valueOf(employee.getId())));
+                    }
+                    // --- Fallback extraction for unitId, joiningDate remains unchanged ---
+                    // Extract unitId from phrases like 'unit 101'
+                    if (entities.get("unitId") == null) {
+                        java.util.regex.Matcher m = java.util.regex.Pattern.compile("unit\\s*(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(entities.getOrDefault("rawText", ""));
+                        if (m.find()) entities.put("unitId", m.group(1));
                     }
                     // Extract joiningDate from date-like phrases (dd/MM/yyyy or dd/MM/yyyy, HH:mm:ss)
                     if (entities.get("joiningDate") == null) {
                         java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d{2}/\\d{2}/\\d{4}(?:, \\d{2}:\\d{2}:\\d{2})?)").matcher(entities.getOrDefault("rawText", ""));
                         if (m.find()) entities.put("joiningDate", m.group(1));
                     }
-                    // Check for required fields
+                    // Check for required fields (email is auto if names present)
                     List<String> missing = new ArrayList<>();
                     if (entities.get("firstName") == null) missing.add("first name");
                     if (entities.get("lastName") == null) missing.add("last name");
-                    if (entities.get("email") == null) missing.add("email");
+                    if (entities.get("email") == null && entities.get("firstName") != null && entities.get("lastName") != null) {
+                        // Should have been auto-generated; safeguard
+                        String baseLocal = (entities.get("firstName") + "." + entities.get("lastName")).toLowerCase().replaceAll("\\s+", "");
+                        String domain = "@company.com";
+                        String candidate = baseLocal + domain;
+                        int suffix = 2;
+                        while (employeeRepository.findByEmail(candidate).isPresent() || userRepository.existsByUsername(candidate)) {
+                            candidate = baseLocal + suffix + domain;
+                            suffix++;
+                        }
+                        entities.put("email", candidate);
+                    }
                     if (missing.isEmpty()) {
                         // All required fields present, create employee
                         ChatResponse resp = createEmployeeViaChat(entities, auth);
@@ -947,6 +1056,30 @@ public class ChatbotController {
             emp.setCreatedAt(createdAt); // requires model support
             log.info("[Chatbot] Creating employee: firstName={}, lastName={}, email={}, role={}, unitId={}, managerId={}, joiningDate={}, createdAt={}", firstName, lastName, email, roleStr, unitId, managerId, joiningDate, createdAt);
             org.example.model.Employee saved = employeeRepository.save(emp);
+            // Create corresponding user if missing
+            try {
+                if (!userRepository.existsByUsername(saved.getEmail())) {
+                    log.info("[Chatbot] Provisioning user for new employee: id={}, email={}, role={}", saved.getId(), saved.getEmail(), saved.getRole());
+                    org.example.model.User u = new org.example.model.User();
+                    u.setUsername(saved.getEmail());
+                    String rolePlain = Optional.ofNullable(saved.getRole()).orElse("employee").toLowerCase();
+                    u.setRoles(new String[]{rolePlain.toUpperCase()});
+                    String defaultPassword = switch (rolePlain) {
+                        case "admin" -> "Admin@123";
+                        case "manager" -> "Manager@123";
+                        case "teamlead" -> "Teamlead@123";
+                        case "employee" -> "Employee@123";
+                        default -> "User@123";
+                    };
+                    u.setPassword(defaultPassword);
+                    org.example.model.User savedUser = userService.save(u); // bcrypt hashing inside
+                    log.info("[Chatbot] User provisioned: id={}, username={} (roles={})", savedUser.getId(), savedUser.getUsername(), java.util.Arrays.toString(savedUser.getRoles()));
+                } else {
+                    log.info("[Chatbot] Skipping user provision: username already exists: {}", saved.getEmail());
+                }
+            } catch (Exception ex) {
+                log.error("[Chatbot] Failed to provision user for employee {} with email {}: {}", saved.getId(), saved.getEmail(), ex.getMessage(), ex);
+            }
             Map<String,Object> item = new LinkedHashMap<>();
             item.put("id", saved.getId());
             item.put("firstName", saved.getFirstName());
@@ -1061,9 +1194,14 @@ public class ChatbotController {
                 return new ChatResponse("You are not allowed to update this employee.", List.of(), entities);
             }
 
+            // Track original values for name/email change logic
+            String oldFirst = e.getFirstName();
+            String oldLast = e.getLastName();
+            String oldEmail = e.getEmail();
+
             // Log before state
             log.info("[Chatbot] Before update: {}", e);
-            // Apply updates
+            // Apply updates to fields
             if (entities.get("firstName") != null) e.setFirstName(entities.get("firstName"));
             if (entities.get("lastName") != null) e.setLastName(entities.get("lastName"));
             if (entities.get("unitId") != null) e.setUnitId(Long.parseLong(entities.get("unitId")));
@@ -1071,8 +1209,59 @@ public class ChatbotController {
             if (entities.get("email") != null) e.setEmail(entities.get("email"));
             if (entities.get("joiningDate") != null) e.setJoiningDate(java.time.LocalDate.parse(entities.get("joiningDate")));
             if (entities.get("role") != null) e.setRole(entities.get("role"));
+
+            // Auto-update email if name changed and email wasn't explicitly provided
+            boolean nameChanged = !Objects.equals(oldFirst, e.getFirstName()) || !Objects.equals(oldLast, e.getLastName());
+            boolean emailProvided = entities.get("email") != null && !entities.get("email").isBlank();
+            if (nameChanged && !emailProvided) {
+                String baseLocal = (Optional.ofNullable(e.getFirstName()).orElse("") + "." + Optional.ofNullable(e.getLastName()).orElse("")).toLowerCase().replaceAll("\\s+", "");
+                String domain = "@company.com";
+                String candidate = baseLocal + domain;
+                int suffix = 2;
+                while (employeeRepository.findByEmail(candidate).isPresent() || userRepository.existsByUsername(candidate)) {
+                    candidate = baseLocal + suffix + domain;
+                    suffix++;
+                }
+                e.setEmail(candidate);
+            }
+            // If explicit email provided and it's different, ensure uniqueness across employees
+            if (emailProvided) {
+                String proposed = entities.get("email");
+                if (!Objects.equals(proposed, oldEmail)) {
+                    Optional<org.example.model.Employee> existing = employeeRepository.findByEmail(proposed);
+                    if (existing.isPresent() && !existing.get().getId().equals(e.getId())) {
+                        return new ChatResponse("Email already in use. Please provide a different email.", List.of(), entities);
+                    }
+                }
+            }
+
             org.example.model.Employee saved = employeeRepository.save(e);
-            // Log after state
+
+            // If email changed due to name update, propagate to user.username with collision handling
+            if (!Objects.equals(oldEmail, saved.getEmail())) {
+                userRepository.findByUsername(oldEmail).ifPresent(user -> {
+                    String baseLocal = saved.getEmail().substring(0, saved.getEmail().indexOf('@'));
+                    String domain = saved.getEmail().substring(saved.getEmail().indexOf('@'));
+                    String candidate = baseLocal + domain;
+                    // If some other user already has this username, add numeric suffixes
+                    if (userRepository.existsByUsername(candidate)) {
+                        // If the existing username is this same user (unlikely since we searched by oldEmail), skip this branch
+                        int suffix = 2;
+                        while (userRepository.existsByUsername(baseLocal + suffix + domain)) {
+                            suffix++;
+                        }
+                        candidate = baseLocal + suffix + domain;
+                    }
+                    user.setUsername(candidate);
+                    try {
+                        userRepository.save(user);
+                    } catch (Exception ex) {
+                        log.warn("[Chatbot] Failed to update linked user username from {} to {}: {}", oldEmail, candidate, ex.getMessage());
+                    }
+                });
+            }
+
+            // // Log after state
             log.info("[Chatbot] After update: {}", saved);
             Map<String,Object> item = new LinkedHashMap<>();
             item.put("id", saved.getId());

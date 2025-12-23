@@ -1,7 +1,8 @@
 package org.example.model;
 
 import jakarta.persistence.*;
-import org.hibernate.annotations.Type;
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 
 @Entity
 @Table(name = "\"user\"")
@@ -11,8 +12,9 @@ public class User {
     private Long id;
     private String username;
     private String password;
-    @Convert(converter = StringArrayConverter.class)
-    @Column(name = "roles")
+    // Store as PostgreSQL text[]
+    @JdbcTypeCode(SqlTypes.ARRAY)
+    @Column(name = "roles", columnDefinition = "text[]")
     private String[] roles;
     private String refreshToken;
 
