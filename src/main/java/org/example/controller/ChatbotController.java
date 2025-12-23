@@ -278,8 +278,95 @@ public class ChatbotController {
                 return ResponseEntity.ok(resp);
             }
 
+            // --- Begin: Recognition Type update multi-turn flow (resume) ---
+            if (pending != null && "recognition_type_update".equals(pending.entities.getOrDefault("pendingType", ""))) {
+                Map<String, String> fields = new HashMap<>(pending.entities);
+                // Use latest follow-up text for inference
+                fields.put("rawText", req.message());
+                try {
+                    // Pin original intent/object from pending, so follow-up LLM extraction can't flip them
+                    String pinnedIntent = fields.get("intent");
+                    String pinnedObject = fields.get("object");
+                    org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(req.message(), fields, null);
+                    fields.putAll(result.fields);
+                    if (pinnedIntent != null) fields.put("intent", pinnedIntent);
+                    if (pinnedObject != null) fields.put("object", pinnedObject);
+                    String idStr = fields.getOrDefault("id", null);
+                    java.util.UUID uuid = null; Long id = null;
+                    if (idStr != null && !idStr.isBlank()) {
+                        try { id = Long.parseLong(idStr); } catch (Exception ignore) {}
+                        try { uuid = java.util.UUID.fromString(idStr); } catch (Exception ignore) {}
+                    }
+                    String newName = fields.getOrDefault("typeName", null);
+                    // Fallback: infer typeName directly from the follow-up if LLM didn’t extract it
+                    if (newName == null || newName.isBlank()) {
+                        String raw = Optional.ofNullable(fields.get("rawText")).orElse(req.message()).trim();
+                        // Try a few friendly patterns like: "name is X", "rename to X", "type name X"
+                        java.util.regex.Matcher m1 = java.util.regex.Pattern.compile("(?i)^(?:name(?:\\s+is)?|type\\s*name|rename(?:\\s+to)?|to)\\s*[:\\-]?\\s*(.+)$").matcher(raw);
+                        if (m1.find()) {
+                            newName = m1.group(1).trim();
+                        } else {
+                            // As a pragmatic fallback: if it’s a short phrase/word, treat the whole message as the new name
+                            if (!raw.isBlank() && raw.length() <= 60) {
+                                newName = raw;
+                            }
+                        }
+                        if (newName != null && !newName.isBlank()) {
+                            fields.put("typeName", newName);
+                        }
+                    }
+                    // Permission check
+                    String role = (auth != null && auth.getAuthorities() != null)
+                        ? auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("")
+                        : "";
+                    if (!(role.toUpperCase().contains("MANAGER") || role.toUpperCase().contains("ADMIN"))) {
+                        history.setPendingCreate(userEmail, null);
+                        String msg = "Only managers can perform this operation on recognition types.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), fields));
+                    }
+                    Optional<RecognitionType> opt = Optional.empty();
+                    if (id != null) opt = recognitionTypeRepository.findById(id);
+                    else if (uuid != null) opt = recognitionTypeRepository.findByUuid(uuid);
+                    if (opt.isEmpty()) {
+                        history.setPendingCreate(userEmail, null);
+                        String msg = "Recognition type not found for update.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), fields));
+                    }
+                    if (newName == null || newName.isBlank()) {
+                        ChatHistoryService.PendingCreate pc = new ChatHistoryService.PendingCreate();
+                        pc.entities.putAll(fields);
+                        pc.entities.put("pendingType", "recognition_type_update");
+                        pc.entities.put("id", idStr);
+                        pc.awaiting = "typeName";
+                        history.setPendingCreate(userEmail, pc);
+                        String prompt = "Please provide the new name for the recognition type.";
+                        history.append(userEmail, "bot", prompt);
+                        return ResponseEntity.ok(new ChatResponse(prompt, List.of(), fields));
+                    }
+                    RecognitionType t = opt.get();
+                    t.setTypeName(newName);
+                    RecognitionType saved = recognitionTypeRepository.save(t);
+                    history.setPendingCreate(userEmail, null);
+                    String msg = "Recognition type updated: " + saved.getTypeName();
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(Map.of("id", saved.getId(), "typeName", saved.getTypeName())), fields));
+                } catch (Exception ex) {
+                    String msg = "I had trouble contacting the AI service. Please try again in a moment.";
+                    history.append(userEmail, "bot", msg);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(), pending.entities));
+                }
+            }
+            // --- End: Recognition Type update multi-turn flow (resume) ---
+
             if (pending != null) {
                 try {
+                    // Pin original intent/object from pending to keep flow consistent
+                    String pinnedIntent = pending.entities.get("intent");
+                    String pinnedObject = pending.entities.get("object");
+                    // Use latest follow-up text
+                    pending.entities.put("rawText", req.message());
                     org.example.service.LlmRecognitionService.LlmExtractionResult result = llmService.extract(req.message(), pending.entities, null);
                     // normalize recipient
                     if (result.fields.containsKey("recipient") && !result.fields.containsKey("recipientName")) {
@@ -288,6 +375,8 @@ public class ChatbotController {
                     result.fields.putIfAbsent("rawText", req.message());
                     pending.entities.clear();
                     pending.entities.putAll(result.fields);
+                    if (pinnedIntent != null) pending.entities.put("intent", pinnedIntent);
+                    if (pinnedObject != null) pending.entities.put("object", pinnedObject);
                     if (result.complete) {
                         history.setPendingCreate(userEmail, null);
                         String reply = createService.create(result.fields, auth);
@@ -297,7 +386,7 @@ public class ChatbotController {
                     pending.awaiting = String.join(",", result.missing);
                     history.setPendingCreate(userEmail, pending);
                     history.append(userEmail, "bot", result.followupPrompt);
-                    return ResponseEntity.ok(new ChatResponse(result.followupPrompt, List.of(), result.fields));
+                    return ResponseEntity.ok(new ChatResponse(result.followupPrompt, List.of(), pending.entities));
                 } catch (Exception ex) {
                     String msg = "I had trouble contacting the AI service. Please try again in a moment.";
                     history.append(userEmail, "bot", msg);
@@ -389,30 +478,120 @@ public class ChatbotController {
                     }
                 }
                 // --- End: Employee create multi-turn flow (initiate) ---
-                // --- Begin: Recognition create multi-turn flow (initiate) ---
-                if ("recognition".equalsIgnoreCase(entities.get("object"))) {
-                    // Check for required fields
-                    List<String> missing = new ArrayList<>();
-                    if (entities.get("recipient") == null) missing.add("recipient");
-                    if (entities.get("message") == null) missing.add("message");
-                    if (missing.isEmpty()) {
-                        // All required fields present, create recognition
-                        ChatResponse resp = createRecognitionViaChat(entities);
-                        history.append(userEmail, "bot", resp.reply());
-                        return ResponseEntity.ok(resp);
-                    } else {
-                        // Start pending recognition create
-                        ChatHistoryService.PendingCreate pc = new ChatHistoryService.PendingCreate();
-                        pc.entities.putAll(entities);
-                        pc.entities.put("pendingType", "recognition");
-                        pc.awaiting = String.join(",", missing);
-                        history.setPendingCreate(userEmail, pc);
-                        String prompt = "Please provide the following to create the recognition: " + String.join(", ", missing) + ".";
-                        history.append(userEmail, "bot", prompt);
-                        return ResponseEntity.ok(new ChatResponse(prompt, List.of(), entities));
+                // --- Begin: Recognition Type create multi-turn flow (initiate) ---
+                if ("recognition_types".equalsIgnoreCase(entities.get("object")) || "recognition_type".equalsIgnoreCase(entities.get("object"))) {
+                    String typeName = entities.getOrDefault("typeName", null);
+                    String role = (auth != null && auth.getAuthorities() != null)
+                        ? auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("")
+                        : "";
+                    if (!(role.toUpperCase().contains("MANAGER") || role.toUpperCase().contains("ADMIN"))) {
+                        String msg = "Only managers can perform this operation on recognition types.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                    }
+                    if (typeName == null || typeName.isBlank()) {
+                        String msg = "Please provide the type name to create a recognition type.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                    }
+                    RecognitionType t = new RecognitionType();
+                    t.setTypeName(typeName);
+                    t.setCreatedAt(java.time.Instant.now());
+                    // Set createdBy to the current user's employee id
+                    org.example.model.Employee creator = auth != null ? employeeRepository.findByEmail(auth.getName()).orElse(null) : null;
+                    if (creator != null) {
+                        t.setCreatedBy(creator.getId());
+                    }
+                    RecognitionType saved = recognitionTypeRepository.save(t);
+                    // reuse existing 'creator' variable from above to build label
+                    String createdByLabel = creator != null ? (Optional.ofNullable(creator.getFirstName()).orElse(creator.getEmail()!=null?creator.getEmail():"user") + (creator.getLastName()!=null?" "+creator.getLastName():"")) : (auth!=null?auth.getName():"unknown");
+                    String msg = "Recognition type created: " + saved.getTypeName() + " (by " + createdByLabel + ")";
+                    history.append(userEmail, "bot", msg);
+                    Map<String,Object> item = new LinkedHashMap<>();
+                    item.put("id", saved.getId());
+                    item.put("typeName", saved.getTypeName());
+                    item.put("createdBy", saved.getCreatedBy());
+                    item.put("createdAt", saved.getCreatedAt()!=null?saved.getCreatedAt().toString():null);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(item), entities));
+                }
+                // --- End: Recognition Type create multi-turn flow (initiate) ---
+                // --- Begin: Recognition Type update/delete multi-turn flow (initiate) ---
+                if ("recognition_types".equalsIgnoreCase(entities.get("object")) || "recognition_type".equalsIgnoreCase(entities.get("object"))) {
+                    String credIntent = entities.getOrDefault("intent", "");
+                    if ("update".equalsIgnoreCase(credIntent)) {
+                        String idStr = entities.getOrDefault("id", null);
+                        String typeName = entities.getOrDefault("typeName", null);
+                        java.util.UUID uuid = null;
+                        Long id = null;
+                        if (idStr != null && !idStr.isBlank()) {
+                            try { id = Long.parseLong(idStr); } catch (Exception ignore) {}
+                            try { uuid = java.util.UUID.fromString(idStr); } catch (Exception ignore) {}
+                        }
+                        String role = (auth != null && auth.getAuthorities() != null)
+                            ? auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("")
+                            : "";
+                        if (!(role.toUpperCase().contains("MANAGER") || role.toUpperCase().contains("ADMIN"))) {
+                            String msg = "Only managers can perform this operation on recognition types.";
+                            history.append(userEmail, "bot", msg);
+                            return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                        }
+                        Optional<RecognitionType> opt = Optional.empty();
+                        if (id != null) opt = recognitionTypeRepository.findById(id);
+                        else if (uuid != null) opt = recognitionTypeRepository.findByUuid(uuid);
+                        if (opt.isEmpty()) {
+                            String msg = "Recognition type not found for update.";
+                            history.append(userEmail, "bot", msg);
+                            return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                        }
+                        // If missing new name, start follow-up
+                        if (typeName == null || typeName.isBlank()) {
+                            ChatHistoryService.PendingCreate pc = new ChatHistoryService.PendingCreate();
+                            pc.entities.putAll(initialEntities);
+                            pc.entities.put("pendingType", "recognition_type_update");
+                            pc.entities.put("id", idStr);
+                            pc.awaiting = "typeName";
+                            history.setPendingCreate(userEmail, pc);
+                            String prompt = "Please provide the new name for the recognition type.";
+                            history.append(userEmail, "bot", prompt);
+                            return ResponseEntity.ok(new ChatResponse(prompt, List.of(), pc.entities));
+                        }
+                        RecognitionType t = opt.get();
+                        t.setTypeName(typeName);
+                        recognitionTypeRepository.save(t);
+                        String msg = "Recognition type updated: " + t.getTypeName();
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(Map.of("id", t.getId(), "typeName", t.getTypeName())), initialEntities));
+                    } else if ("delete".equalsIgnoreCase(credIntent)) {
+                        String idStr = entities.getOrDefault("id", null);
+                        java.util.UUID uuid = null;
+                        Long id = null;
+                        if (idStr != null && !idStr.isBlank()) {
+                            try { id = Long.parseLong(idStr); } catch (Exception ignore) {}
+                            try { uuid = java.util.UUID.fromString(idStr); } catch (Exception ignore) {}
+                        }
+                        String role = (auth != null && auth.getAuthorities() != null)
+                            ? auth.getAuthorities().stream().findFirst().map(org.springframework.security.core.GrantedAuthority::getAuthority).orElse("")
+                            : "";
+                        if (!(role.toUpperCase().contains("MANAGER") || role.toUpperCase().contains("ADMIN"))) {
+                            String msg = "Only managers can perform this operation on recognition types.";
+                            history.append(userEmail, "bot", msg);
+                            return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                        }
+                        Optional<RecognitionType> opt = Optional.empty();
+                        if (id != null) opt = recognitionTypeRepository.findById(id);
+                        else if (uuid != null) opt = recognitionTypeRepository.findByUuid(uuid);
+                        if (opt.isEmpty()) {
+                            String msg = "Recognition type not found for delete.";
+                            history.append(userEmail, "bot", msg);
+                            return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
+                        }
+                        recognitionTypeRepository.deleteById(opt.get().getId());
+                        String msg = "Recognition type deleted.";
+                        history.append(userEmail, "bot", msg);
+                        return ResponseEntity.ok(new ChatResponse(msg, List.of(), entities));
                     }
                 }
-                // --- End: Recognition create multi-turn flow (initiate) ---
+                // --- End: Recognition Type update/delete multi-turn flow (initiate) ---
                 // For other cases, defer to intent handling
                 ChatResponse resp = handleIntent(intent, initialEntities, auth, userEmail);
                 history.append(userEmail, "bot", resp.reply());
@@ -581,10 +760,21 @@ public class ChatbotController {
                     RecognitionType t = new RecognitionType();
                     t.setTypeName(typeName);
                     t.setCreatedAt(java.time.Instant.now());
+                    // Set createdBy to the current user's employee id
+                    org.example.model.Employee creator = auth != null ? employeeRepository.findByEmail(auth.getName()).orElse(null) : null;
+                    if (creator != null) {
+                        t.setCreatedBy(creator.getId());
+                    }
                     RecognitionType saved = recognitionTypeRepository.save(t);
-                    String msg = "Recognition type created: " + saved.getTypeName();
+                    String createdByLabel = creator != null ? (Optional.ofNullable(creator.getFirstName()).orElse(creator.getEmail()!=null?creator.getEmail():"user") + (creator.getLastName()!=null?" "+creator.getLastName():"")) : (auth!=null?auth.getName():"unknown");
+                    String msg = "Recognition type created: " + saved.getTypeName() + " (by " + createdByLabel + ")";
                     history.append(userEmail, "bot", msg);
-                    return ResponseEntity.ok(new ChatResponse(msg, List.of(Map.of("id", saved.getId(), "typeName", saved.getTypeName())), initialEntities));
+                    Map<String,Object> item = new LinkedHashMap<>();
+                    item.put("id", saved.getId());
+                    item.put("typeName", saved.getTypeName());
+                    item.put("createdBy", saved.getCreatedBy());
+                    item.put("createdAt", saved.getCreatedAt()!=null?saved.getCreatedAt().toString():null);
+                    return ResponseEntity.ok(new ChatResponse(msg, List.of(item), initialEntities));
                 } else if ("update".equalsIgnoreCase(credIntent)) {
                     Optional<RecognitionType> opt = Optional.empty();
                     if (id != null) opt = recognitionTypeRepository.findById(id);
@@ -594,8 +784,20 @@ public class ChatbotController {
                         history.append(userEmail, "bot", msg);
                         return ResponseEntity.ok(new ChatResponse(msg, List.of(), initialEntities));
                     }
+                    // If missing new name, start follow-up
+                    if (typeName == null || typeName.isBlank()) {
+                        ChatHistoryService.PendingCreate pc = new ChatHistoryService.PendingCreate();
+                        pc.entities.putAll(initialEntities);
+                        pc.entities.put("pendingType", "recognition_type_update");
+                        pc.entities.put("id", idStr);
+                        pc.awaiting = "typeName";
+                        history.setPendingCreate(userEmail, pc);
+                        String prompt = "Please provide the new name for the recognition type.";
+                        history.append(userEmail, "bot", prompt);
+                        return ResponseEntity.ok(new ChatResponse(prompt, List.of(), pc.entities));
+                    }
                     RecognitionType t = opt.get();
-                    if (typeName != null && !typeName.isBlank()) t.setTypeName(typeName);
+                    t.setTypeName(typeName);
                     recognitionTypeRepository.save(t);
                     String msg = "Recognition type updated: " + t.getTypeName();
                     history.append(userEmail, "bot", msg);
@@ -604,6 +806,38 @@ public class ChatbotController {
                     Optional<RecognitionType> opt = Optional.empty();
                     if (id != null) opt = recognitionTypeRepository.findById(id);
                     else if (uuid != null) opt = recognitionTypeRepository.findByUuid(uuid);
+                    // Fallback: allow delete by typeName if id/uuid missing
+                    if (opt.isEmpty() && typeName != null && !typeName.isBlank()) {
+                        List<RecognitionType> matches = recognitionTypeRepository.findByTypeNameContainingIgnoreCase(typeName);
+                        if (!matches.isEmpty()) {
+                            // Prefer exact ignore-case match if available
+                            Optional<RecognitionType> exact = matches.stream()
+                                .filter(rt -> rt.getTypeName() != null && rt.getTypeName().equalsIgnoreCase(typeName))
+                                .findFirst();
+                            if (exact.isPresent()) {
+                                opt = exact;
+                            } else if (matches.size() == 1) {
+                                opt = Optional.of(matches.get(0));
+                            } else {
+                                StringBuilder msg = new StringBuilder("Multiple recognition types matched '" + typeName + "'. Please specify the id to delete.\n");
+                                for (RecognitionType t : matches) {
+                                    msg.append("#").append(t.getId()).append(" • ")
+                                       .append(t.getTypeName() != null ? t.getTypeName() : "-")
+                                       .append("\n");
+                                }
+                                history.append(userEmail, "bot", msg.toString());
+                                // Build items as List<Map<String,Object>>
+                                List<Map<String, Object>> items = new ArrayList<>();
+                                for (RecognitionType t : matches) {
+                                    Map<String, Object> item = new LinkedHashMap<>();
+                                    item.put("id", t.getId());
+                                    item.put("typeName", t.getTypeName());
+                                    items.add(item);
+                                }
+                                return ResponseEntity.ok(new ChatResponse(msg.toString(), items, initialEntities));
+                            }
+                        }
+                    }
                     if (opt.isEmpty()) {
                         String msg = "Recognition type not found for delete.";
                         history.append(userEmail, "bot", msg);
