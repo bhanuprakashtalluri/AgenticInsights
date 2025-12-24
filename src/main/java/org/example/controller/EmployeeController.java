@@ -6,6 +6,7 @@ import org.example.dto.EmployeeUpdateRequest;
 import org.example.model.Employee;
 import org.example.repository.EmployeeRepository;
 import org.example.util.EntityMapper;
+import org.example.util.RoleUtils;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -17,63 +18,41 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.security.core.Authentication;
+import org.example.service.AccessControlService;
+import org.example.service.EmployeeQueryService;
+import org.example.util.IdOrUuidResolver;
+import org.example.util.ParamUtils;
 
 @RestController
 @RequestMapping("/employees")
 public class EmployeeController {
 
     private final EmployeeRepository employeeRepository;
+    private final AccessControlService access;
 
     public EmployeeController(EmployeeRepository employeeRepository) {
         this.employeeRepository = employeeRepository;
+        this.access = new AccessControlService();
     }
 
     @PreAuthorize("hasAnyRole('ADMIN','MANAGER','TEAMLEAD')")
     @PostMapping
     public ResponseEntity<EmployeeResponse> create(@RequestBody EmployeeCreateRequest req, Authentication authentication) {
         Employee actor = employeeRepository.findByEmail(authentication.getName()).orElse(null);
-        String role = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
-        // Enforce scope defaults and checks
-        if ("ROLE_TEAMLEAD".equals(role)) {
-            if (actor == null) return ResponseEntity.status(403).build();
-            // Teamlead can only create within their team and unit
-            Long myId = actor.getId();
-            Long myUnit = actor.getUnitId();
-            if (req.managerId == null) req.managerId = myId;
-            if (req.unitId == null) req.unitId = myUnit;
-            if (!myId.equals(req.managerId) || (myUnit != null && req.unitId != null && !myUnit.equals(req.unitId))) {
-                return ResponseEntity.status(403).body(null);
-            }
-            // Teamlead cannot create MANAGER or ADMIN accounts
-            if (req.role != null && req.role.equalsIgnoreCase("manager")) return ResponseEntity.status(403).build();
-            if (req.role != null && req.role.equalsIgnoreCase("admin")) return ResponseEntity.status(403).build();
-        } else if ("ROLE_MANAGER".equals(role)) {
-            if (actor == null) return ResponseEntity.status(403).build();
-            Long myUnit = actor.getUnitId();
-            if (req.unitId == null) req.unitId = myUnit;
-            if (myUnit != null && req.unitId != null && !myUnit.equals(req.unitId)) {
-                return ResponseEntity.status(403).build();
-            }
-            // Manager cannot create ADMIN
-            if (req.role != null && req.role.equalsIgnoreCase("admin")) return ResponseEntity.status(403).build();
+        String role = RoleUtils.getRole(authentication);
+        if (!access.canCreateEmployee(role, actor, req.managerId, req.unitId, req.role)) {
+            return ResponseEntity.status(403).build();
         }
         Employee e = new Employee();
         e.setFirstName(req.firstName);
         e.setLastName(req.lastName);
-        e.setUnitId(req.unitId);
-        e.setManagerId(req.managerId);
+        e.setUnitId(req.unitId != null ? req.unitId : (actor != null ? actor.getUnitId() : null));
+        e.setManagerId(req.managerId != null ? req.managerId : (actor != null ? actor.getId() : null));
         e.setEmail(req.email);
         if (req.joiningDate != null) e.setJoiningDate(java.time.LocalDate.parse(req.joiningDate));
         e.setRole(req.role == null ? "employee" : req.role);
         Employee saved = employeeRepository.save(e);
         return ResponseEntity.status(201).body(EntityMapper.toEmployeeResponse(saved));
-    }
-
-    // Helper method for 'all' check
-    private boolean isAll(Object param) {
-        if (param == null) return false;
-        if (param instanceof String s) return s.equalsIgnoreCase("all");
-        return false;
     }
 
     @PreAuthorize("isAuthenticated()")
@@ -86,7 +65,7 @@ public class EmployeeController {
                                Authentication authentication) {
         Pageable p = PageRequest.of(page, size);
         Page<Employee> pageResult;
-        String userRole = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        String userRole = RoleUtils.getRole(authentication);
         String userEmail = authentication.getName();
         if (userRole.equals("ROLE_EMPLOYEE")) {
             Optional<Employee> empOpt = employeeRepository.findByEmail(userEmail);
@@ -102,7 +81,11 @@ public class EmployeeController {
             // Admin or fallback
             pageResult = employeeRepository.findAll(p);
         }
-        return pageResult.map(EntityMapper::toEmployeeResponse);
+        // Apply explicit filters (within scoped page)
+        List<Employee> scoped = pageResult.getContent();
+        scoped = EmployeeQueryService.filter(scoped, role, managerId, unitId, null);
+        Page<Employee> finalPage = new org.springframework.data.domain.PageImpl<>(scoped, PageRequest.of(page, size), scoped.size());
+        return finalPage.map(EntityMapper::toEmployeeResponse);
     }
 
     @PreAuthorize("hasAnyRole('ADMIN','MANAGER','TEAMLEAD','EMPLOYEE')")
@@ -112,7 +95,7 @@ public class EmployeeController {
         if (id != null) e = employeeRepository.findById(id);
         else if (uuid != null) e = employeeRepository.findByUuid(uuid);
         if (e.isEmpty()) return ResponseEntity.notFound().build();
-        String authRole = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        String authRole = RoleUtils.getRole(authentication);
         String email = authentication.getName();
         Employee target = e.get();
         if ("ROLE_EMPLOYEE".equals(authRole)) {
@@ -130,29 +113,14 @@ public class EmployeeController {
     @PreAuthorize("hasAnyRole('ADMIN','MANAGER','TEAMLEAD')")
     @PutMapping("/single")
     public ResponseEntity<EmployeeResponse> update(@RequestParam(required = false) Long id, @RequestParam(required = false) UUID uuid, @RequestBody EmployeeUpdateRequest req, Authentication authentication) {
-        Optional<Employee> opt = Optional.empty();
-        if (id != null) opt = employeeRepository.findById(id);
-        else if (uuid != null) opt = employeeRepository.findByUuid(uuid);
+        Optional<Employee> opt = IdOrUuidResolver.resolve(id, uuid, employeeRepository::findById, employeeRepository::findByUuid);
         if (opt.isEmpty()) return ResponseEntity.notFound().build();
         Employee actor = employeeRepository.findByEmail(authentication.getName()).orElse(null);
-        String role = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        String role = RoleUtils.getRole(authentication);
         Employee e = opt.get();
-        // Scope checks
-        if ("ROLE_TEAMLEAD".equals(role)) {
-            if (actor == null || e.getManagerId() == null || !e.getManagerId().equals(actor.getId())) return ResponseEntity.status(403).build();
-            // Teamlead cannot move employee to another manager/unit
-            if (req.managerId != null && !req.managerId.equals(actor.getId())) return ResponseEntity.status(403).build();
-            if (req.unitId != null && actor.getUnitId() != null && !req.unitId.equals(actor.getUnitId())) return ResponseEntity.status(403).build();
-            // Teamlead cannot set role to MANAGER or ADMIN
-            if (req.role != null && (req.role.equalsIgnoreCase("manager") || req.role.equalsIgnoreCase("admin"))) return ResponseEntity.status(403).build();
-        } else if ("ROLE_MANAGER".equals(role)) {
-            if (actor == null || e.getUnitId() == null || !e.getUnitId().equals(actor.getUnitId())) return ResponseEntity.status(403).build();
-            // Manager cannot promote to ADMIN
-            if (req.role != null && req.role.equalsIgnoreCase("admin")) return ResponseEntity.status(403).build();
-            // Prevent moving employee to a different unit than manager's
-            if (req.unitId != null && actor.getUnitId() != null && !req.unitId.equals(actor.getUnitId())) return ResponseEntity.status(403).build();
+        if (!access.canUpdateEmployee(role, actor, e, req.managerId, req.unitId, req.role)) {
+            return ResponseEntity.status(403).build();
         }
-        // Apply updates
         if (req.firstName != null) e.setFirstName(req.firstName);
         if (req.lastName != null) e.setLastName(req.lastName);
         if (req.unitId != null) e.setUnitId(req.unitId);
@@ -167,17 +135,13 @@ public class EmployeeController {
     @PreAuthorize("hasAnyRole('ADMIN','MANAGER','TEAMLEAD')")
     @DeleteMapping("/single")
     public ResponseEntity<?> delete(@RequestParam(required = false) Long id, @RequestParam(required = false) UUID uuid, Authentication authentication) {
-        Optional<Employee> opt = Optional.empty();
-        if (id != null) opt = employeeRepository.findById(id);
-        else if (uuid != null) opt = employeeRepository.findByUuid(uuid);
+        Optional<Employee> opt = IdOrUuidResolver.resolve(id, uuid, employeeRepository::findById, employeeRepository::findByUuid);
         if (opt.isEmpty()) return ResponseEntity.notFound().build();
         Employee target = opt.get();
         Employee actor = employeeRepository.findByEmail(authentication.getName()).orElse(null);
-        String role = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
-        if ("ROLE_TEAMLEAD".equals(role)) {
-            if (actor == null || target.getManagerId() == null || !target.getManagerId().equals(actor.getId())) return ResponseEntity.status(403).build();
-        } else if ("ROLE_MANAGER".equals(role)) {
-            if (actor == null || target.getUnitId() == null || !target.getUnitId().equals(actor.getUnitId())) return ResponseEntity.status(403).build();
+        String role = RoleUtils.getRole(authentication);
+        if (!access.canDeleteEmployee(role, actor, target)) {
+            return ResponseEntity.status(403).build();
         }
         employeeRepository.deleteById(target.getId());
         return ResponseEntity.noContent().build();
@@ -202,18 +166,9 @@ public class EmployeeController {
                     .map(e -> new org.springframework.data.domain.PageImpl<>(List.of(EntityMapper.toEmployeeResponse(e)), p, 1))
                     .orElseGet(() -> new org.springframework.data.domain.PageImpl<>(List.of(), p, 0));
         }
-        Page<Employee> pageResult;
-        if (name != null && !isAll(name) && !name.isBlank()) {
-            pageResult = employeeRepository.findByFirstNameContainingIgnoreCaseOrLastNameContainingIgnoreCase(name, name, p);
-        } else if (unitId != null && !isAll(unitId)) {
-            pageResult = employeeRepository.findAllByUnitId(unitId, p);
-        } else if (role != null && !isAll(role)) {
-            pageResult = employeeRepository.findAllByRole(role, p);
-        } else if (managerId != null && !isAll(managerId)) {
-            pageResult = employeeRepository.findAllByManagerId(managerId, p);
-        } else {
-            pageResult = employeeRepository.findAll(p);
-        }
+        List<Employee> all = employeeRepository.findAll(p).getContent();
+        List<Employee> filtered = EmployeeQueryService.filter(all, role, managerId, unitId, name);
+        Page<Employee> pageResult = new org.springframework.data.domain.PageImpl<>(filtered, p, filtered.size());
         return pageResult.map(EntityMapper::toEmployeeResponse);
     }
 }

@@ -2,6 +2,8 @@ package org.example.controller;
 
 import org.example.service.ChartService;
 import org.example.service.FileStorageService;
+import org.example.repository.EmployeeRepository;
+import org.example.model.Employee;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -20,10 +22,12 @@ public class InsightsController {
 
     private final ChartService chartService;
     private final FileStorageService fileStorageService;
+    private final EmployeeRepository employeeRepository;
 
-    public InsightsController(ChartService chartService, FileStorageService fileStorageService) {
+    public InsightsController(ChartService chartService, FileStorageService fileStorageService, EmployeeRepository employeeRepository) {
         this.chartService = chartService;
         this.fileStorageService = fileStorageService;
+        this.employeeRepository = employeeRepository;
     }
 
     // Helper method for 'all' check
@@ -45,11 +49,13 @@ public class InsightsController {
         } else if (role.equals("ROLE_TEAMLEAD")) {
             // Only show teamlead's team data
             result.put("scope", "teamlead");
-            result.put("managerId", email); // Should resolve to managerId if needed
+            Long managerId = employeeRepository.findByEmail(email).map(Employee::getId).orElse(null);
+            result.put("managerId", managerId);
         } else if (role.equals("ROLE_MANAGER")) {
             // Only show manager's unit data
             result.put("scope", "manager");
-            result.put("unitId", email); // Should resolve to unitId if needed
+            Long unitId = employeeRepository.findByEmail(email).map(Employee::getUnitId).orElse(null);
+            result.put("unitId", unitId);
         } else {
             // Admin or fallback
             result.put("scope", "admin");

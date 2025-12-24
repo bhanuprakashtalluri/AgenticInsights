@@ -13,13 +13,20 @@ import org.example.service.ChartService;
 import org.example.service.FileStorageService;
 import org.example.util.EntityMapper;
 import org.example.dto.RecognitionChartDTO;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.example.util.RoleUtils;
+import org.example.util.ParamUtils;
+import org.example.service.RecognitionBusinessService;
+import org.example.util.TimeSeriesAggregator;
+import org.example.service.RecognitionQueryService;
+import org.example.util.ApprovalUtils;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 import jakarta.servlet.http.HttpServletRequest;
@@ -34,7 +41,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
-import org.springframework.security.core.Authentication;
 
 @RestController
 @RequestMapping("/recognitions")
@@ -47,9 +53,10 @@ public class RecognitionController {
     private final ChartService chartService;
     private final FileStorageService fileStorageService;
 
+    private final RecognitionBusinessService business = new RecognitionBusinessService();
+
     private static final String CSV_DIR = "artifacts/exports/csv/";
     private static final String JSON_DIR = "artifacts/exports/json/";
-    private static final String GRAPHS_DIR = "artifacts/graphs/";
     private static String timestampedName(String base, String ext) {
         DateTimeFormatter fmt = DateTimeFormatter.ofPattern("dd-MM-yyyy-HH.mm");
         String ts = LocalDateTime.now().format(fmt);
@@ -73,6 +80,7 @@ public class RecognitionController {
     }
 
     // --- CRUD ---
+    @PreAuthorize("isAuthenticated()")
     @PostMapping
     public ResponseEntity<?> create(@RequestBody RecognitionCreateRequest req) {
         try {
@@ -95,9 +103,10 @@ public class RecognitionController {
             r.setCategory(req.category);
             r.setLevel(req.level);
             r.setMessage(req.message);
-            r.setAwardPoints(req.awardPoints == null ? 0 : req.awardPoints);
             if (req.sentAt != null) r.setSentAt(Instant.parse(req.sentAt));
-            r.setApprovalStatus("PENDING"); // always uppercase
+            String typeName = (r.getRecognitionType() != null) ? r.getRecognitionType().getTypeName() : null;
+            r.setAwardPoints(business.calculateAwardPoints(typeName, r.getLevel(), req.awardPoints));
+            r.setApprovalStatus("PENDING");
             Recognition saved = recognitionRepository.save(r);
             Recognition reloaded = recognitionRepository.findByIdWithRelations(saved.getId()).orElse(saved);
             return ResponseEntity.status(201).body(EntityMapper.toRecognitionResponse(reloaded));
@@ -106,6 +115,7 @@ public class RecognitionController {
         }
     }
 
+    @PreAuthorize("isAuthenticated()")
     @GetMapping
     public Page<RecognitionResponse> list(@RequestParam(defaultValue = "0") int page,
                                @RequestParam(defaultValue = "20") int size,
@@ -115,31 +125,35 @@ public class RecognitionController {
         Pageable p = PageRequest.of(page, size);
         List<Recognition> all = recognitionRepository.findAllWithRelations(p).getContent();
         Page<Recognition> pageResult;
-        String role = authentication.getAuthorities().stream().findFirst().map(a -> a.getAuthority()).orElse("");
+        String role = RoleUtils.getRole(authentication);
         String email = authentication.getName();
-        if (role.equals("ROLE_EMPLOYEE")) {
+        if ("ROLE_EMPLOYEE".equals(role)) {
             Long employeeId = employeeRepository.findByEmail(email).map(Employee::getId).orElse(-1L);
             all = all.stream().filter(r -> (r.getSender() != null && r.getSender().getId().equals(employeeId)) || (r.getRecipient() != null && r.getRecipient().getId().equals(employeeId))).toList();
             pageResult = new org.springframework.data.domain.PageImpl<>(all, p, all.size());
-        } else if (role.equals("ROLE_TEAMLEAD")) {
+        } else if ("ROLE_TEAMLEAD".equals(role)) {
             Long managerId = employeeRepository.findByEmail(email).map(Employee::getId).orElse(-1L);
             all = all.stream().filter(r -> r.getRecipient() != null && managerId.equals(r.getRecipient().getManagerId())).toList();
             pageResult = new org.springframework.data.domain.PageImpl<>(all, p, all.size());
-        } else if (role.equals("ROLE_MANAGER")) {
+        } else if ("ROLE_MANAGER".equals(role)) {
             Long unitId = employeeRepository.findByEmail(email).map(Employee::getUnitId).orElse(-1L);
             all = all.stream().filter(r -> r.getRecipient() != null && unitId.equals(r.getRecipient().getUnitId())).toList();
             pageResult = new org.springframework.data.domain.PageImpl<>(all, p, all.size());
         } else {
             pageResult = recognitionRepository.findAllWithRelations(p);
         }
-        return pageResult.map(EntityMapper::toRecognitionResponse);
-    }
-
-    private Long getEmployeeIdByEmail(String email) {
-        return employeeRepository.findByEmail(email).map(Employee::getId).orElse(-1L);
+        // Apply explicit filters if provided (after role-based scoping)
+        List<Recognition> scoped = pageResult.getContent();
+        scoped = RecognitionQueryService.filter(scoped, null, null, null, null, null, null, null, null, null);
+        if (senderId != null || recipientId != null) {
+            scoped = RecognitionQueryService.filter(scoped, recipientId, senderId, null, null, null, null, null, null, null);
+        }
+        Page<Recognition> finalPage = new org.springframework.data.domain.PageImpl<>(scoped, p, scoped.size());
+        return finalPage.map(EntityMapper::toRecognitionResponse);
     }
 
     // Unified get by ID or UUID (as request parameters)
+    @PreAuthorize("isAuthenticated()")
     @GetMapping("/single")
     public ResponseEntity<?> getByIdOrUuid(@RequestParam(required = false) Long id, @RequestParam(required = false) UUID uuid, HttpServletRequest request) {
         Optional<Recognition> opt = Optional.empty();
@@ -151,6 +165,7 @@ public class RecognitionController {
     }
 
     // Unified update by ID or UUID (as request parameters)
+    @PreAuthorize("hasAnyRole('ADMIN','MANAGER')")
     @PutMapping("/single")
     public ResponseEntity<?> update(@RequestParam(required = false) Long id, @RequestParam(required = false) UUID uuid, @RequestBody Recognition req, HttpServletRequest request) {
         Optional<Recognition> opt = Optional.empty();
@@ -158,54 +173,21 @@ public class RecognitionController {
         else if (uuid != null) opt = recognitionRepository.findByUuidWithRelations(uuid);
         if (opt.isEmpty()) return ResponseEntity.notFound().build();
         Recognition r = opt.get();
-        // Update fields
         if (req.getCategory() != null) r.setCategory(req.getCategory());
         if (req.getLevel() != null) r.setLevel(req.getLevel());
         if (req.getMessage() != null) r.setMessage(req.getMessage());
         if (req.getSentAt() != null) r.setSentAt(req.getSentAt());
         if (req.getRecognitionType() != null) r.setRecognitionType(req.getRecognitionType());
-        // Points logic
         String typeName = r.getRecognitionType() != null ? r.getRecognitionType().getTypeName() : null;
-        String level = r.getLevel();
-        if (typeName != null) {
-            if (typeName.equalsIgnoreCase("ecard")) {
-                r.setAwardPoints(0);
-            } else if (typeName.equalsIgnoreCase("ecard_with_points")) {
-                Integer pts = req.getAwardPoints();
-                if (pts != null && (pts == 5 || pts == 10)) {
-                    r.setAwardPoints(pts);
-                } else {
-                    r.setAwardPoints(5); // default to 5 if not valid
-                }
-            } else if (typeName.equalsIgnoreCase("award")) {
-                if (level != null) {
-                    switch (level.toLowerCase()) {
-                        case "bronze" -> r.setAwardPoints(20);
-                        case "silver" -> r.setAwardPoints(25);
-                        case "gold" -> r.setAwardPoints(30);
-                        default -> r.setAwardPoints(0);
-                    }
-                } else {
-                    r.setAwardPoints(0);
-                }
-            }
-        }
-        // Status and rejection reason logic
-        String prevStatus = r.getApprovalStatus();
+        r.setAwardPoints(business.calculateAwardPoints(typeName, r.getLevel(), req.getAwardPoints()));
         String newStatus = req.getApprovalStatus();
-        if (newStatus != null) {
-            r.setApprovalStatus(newStatus);
-            if (!"REJECTED".equalsIgnoreCase(newStatus)) {
-                r.setRejectionReason(null); // clear reason if not rejected
-            } else {
-                r.setRejectionReason(req.getRejectionReason());
-            }
-        }
+        business.applyStatusTransition(r, newStatus, req.getRejectionReason());
         recognitionRepository.save(r);
         return ResponseEntity.ok(EntityMapper.toRecognitionResponse(r));
     }
 
     // Unified delete by ID or UUID (as request parameters)
+    @PreAuthorize("hasAnyRole('ADMIN','MANAGER')")
     @DeleteMapping("/single")
     public ResponseEntity<?> delete(@RequestParam(required = false) Long id, @RequestParam(required = false) UUID uuid, HttpServletRequest request) {
         Optional<Recognition> opt = Optional.empty();
@@ -218,6 +200,7 @@ public class RecognitionController {
     }
 
     // Unified approve by ID or UUID (as request parameters)
+    @PreAuthorize("hasAnyRole('ADMIN','MANAGER')")
     @PatchMapping("/approve")
     public ResponseEntity<?> approve(@RequestParam(required = false) Long id, @RequestParam(required = false) UUID uuid, @RequestBody(required = false) org.example.dto.ApprovalRequest body, @RequestParam(required = false) Long approverId, HttpServletRequest request) {
         Optional<Recognition> opt = Optional.empty();
@@ -225,14 +208,14 @@ public class RecognitionController {
         else if (uuid != null) opt = recognitionRepository.findByUuidWithRelations(uuid);
         if (opt.isEmpty()) return ResponseEntity.notFound().build();
         Recognition r = opt.get();
-        r.setApprovalStatus("APPROVED");
-        r.setRejectionReason(null);
+        business.applyStatusTransition(r, "APPROVED", null);
         recognitionRepository.save(r);
         Recognition reloaded = recognitionRepository.findByIdWithRelations(r.getId()).orElse(r);
         return ResponseEntity.ok(EntityMapper.toRecognitionResponse(reloaded));
     }
 
     // Unified reject by ID or UUID (as request parameters)
+    @PreAuthorize("hasAnyRole('ADMIN','MANAGER')")
     @PatchMapping("/reject")
     public ResponseEntity<?> reject(@RequestParam(required = false) Long id, @RequestParam(required = false) UUID uuid, @RequestBody(required = false) org.example.dto.ApprovalRequest body, @RequestParam(required = false) String reason, @RequestParam(required = false) Long approverId, HttpServletRequest request) {
         Optional<Recognition> opt = Optional.empty();
@@ -240,12 +223,11 @@ public class RecognitionController {
         else if (uuid != null) opt = recognitionRepository.findByUuidWithRelations(uuid);
         if (opt.isEmpty()) return ResponseEntity.notFound().build();
         Recognition r = opt.get();
-        String usedReason = (body != null && body.reason != null) ? body.reason : reason;
+        String usedReason = ApprovalUtils.extractReason(body, reason);
         if (usedReason == null || usedReason.isBlank()) {
             return ResponseEntity.badRequest().body(Map.of("error", "reason is required to reject a recognition"));
         }
-        r.setApprovalStatus("REJECTED");
-        r.setRejectionReason(usedReason);
+        business.applyStatusTransition(r, "REJECTED", usedReason);
         recognitionRepository.save(r);
         Recognition reloaded = recognitionRepository.findByIdWithRelations(r.getId()).orElse(r);
         return ResponseEntity.ok(EntityMapper.toRecognitionResponse(reloaded));
@@ -265,23 +247,13 @@ public class RecognitionController {
                                         @RequestParam(defaultValue = "0") int page,
                                         @RequestParam(defaultValue = "20") int size,
                                         HttpServletRequest request) {
-    Pageable p = PageRequest.of(page, size);
-    List<Recognition> filtered = recognitionRepository.findAllWithRelations(Pageable.unpaged()).getContent();
-        if (name != null && !name.isBlank()) filtered = filtered.stream().filter(r -> r.getCategory() != null && r.getCategory().toLowerCase().contains(name.toLowerCase())).toList();
-        if (unitId != null && !isAll(unitId)) filtered = filtered.stream().filter(r -> r.getRecipient() != null && unitId.equals(r.getRecipient().getUnitId())).toList();
-        if (typeId != null && !isAll(typeId)) filtered = filtered.stream().filter(r -> r.getRecognitionType() != null && typeId.equals(r.getRecognitionType().getId())).toList();
-        if (points != null && !isAll(points)) filtered = filtered.stream().filter(r -> points.equals(r.getAwardPoints())).toList();
-        if (role != null && !role.isBlank() && !role.equalsIgnoreCase("all")) filtered = filtered.stream().filter(r -> r.getRecipient() != null && role.equalsIgnoreCase(r.getRecipient().getRole())).toList();
-        if (status != null && !status.isBlank() && !status.equalsIgnoreCase("all")) {
-            String statusNorm = status.trim().toUpperCase();
-            filtered = filtered.stream().filter(r -> {
-                String s = r.getApprovalStatus();
-                return s != null && statusNorm.equals(s.trim().toUpperCase());
-            }).toList();
-        }
-        if (category != null && !category.isBlank() && !category.equalsIgnoreCase("all")) {
-            String categoryNorm = category.trim().toLowerCase();
-            filtered = filtered.stream().filter(r -> r.getCategory() != null && r.getCategory().toLowerCase().contains(categoryNorm)).toList();
+        Pageable p = PageRequest.of(page, size);
+        List<Recognition> filtered = recognitionRepository.findAllWithRelations(Pageable.unpaged()).getContent();
+        // Apply all supported filters via service
+        filtered = RecognitionQueryService.filter(filtered, null, null, role, status, category, null, unitId, typeId, points);
+        if (name != null && !name.isBlank()) {
+            String nameNorm = name.toLowerCase();
+            filtered = filtered.stream().filter(r -> r.getCategory() != null && r.getCategory().toLowerCase().contains(nameNorm)).toList();
         }
         final List<Recognition> finalFiltered = filtered;
         return finalFiltered.stream().skip((long) page * size).limit(size).map(EntityMapper::toRecognitionResponse).collect(Collectors.collectingAndThen(Collectors.toList(), l -> new org.springframework.data.domain.PageImpl<>(l, p, finalFiltered.size())));
@@ -306,21 +278,7 @@ public class RecognitionController {
         } else {
             list = recognitionRepository.findAllWithRelations(Pageable.unpaged()).getContent();
         }
-        if (recipientId != null && !isAll(recipientId)) list = list.stream().filter(r -> recipientId.equals(r.getRecipientId())).toList();
-        if (senderId != null && !isAll(senderId)) list = list.stream().filter(r -> senderId.equals(r.getSenderId())).toList();
-        if (role != null && !role.isBlank() && !role.equalsIgnoreCase("all")) list = list.stream().filter(r -> r.getRecipient() != null && role.equalsIgnoreCase(r.getRecipient().getRole())).toList();
-        if (status != null && !status.isBlank() && !status.equalsIgnoreCase("all")) {
-            String statusNorm = status.trim().toUpperCase();
-            list = list.stream().filter(r -> {
-                String s = r.getApprovalStatus();
-                return s != null && statusNorm.equals(s.trim().toUpperCase());
-            }).toList();
-        }
-        if (category != null && !category.isBlank() && !category.equalsIgnoreCase("all")) {
-            String categoryNorm = category.trim().toLowerCase();
-            list = list.stream().filter(r -> r.getCategory() != null && r.getCategory().toLowerCase().contains(categoryNorm)).toList();
-        }
-        if (managerId != null && !isAll(managerId)) list = list.stream().filter(r -> r.getRecipient() != null && managerId.equals(r.getRecipient().getManagerId())).toList();
+        list = RecognitionQueryService.filter(list, recipientId, senderId, role, status, category, managerId, null, null, null);
         if (list.isEmpty()) {
             return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=empty.csv")
@@ -360,21 +318,7 @@ public class RecognitionController {
         } else {
             list = recognitionRepository.findAllWithRelations(Pageable.unpaged()).getContent();
         }
-        if (recipientId != null && !isAll(recipientId)) list = list.stream().filter(r -> recipientId.equals(r.getRecipientId())).toList();
-        if (senderId != null && !isAll(senderId)) list = list.stream().filter(r -> senderId.equals(r.getSenderId())).toList();
-        if (role != null && !role.isBlank() && !role.equalsIgnoreCase("all")) list = list.stream().filter(r -> r.getRecipient() != null && role.equalsIgnoreCase(r.getRecipient().getRole())).toList();
-        if (status != null && !status.isBlank() && !status.equalsIgnoreCase("all")) {
-            String statusNorm = status.trim().toUpperCase();
-            list = list.stream().filter(r -> {
-                String s = r.getApprovalStatus();
-                return s != null && statusNorm.equals(s.trim().toUpperCase());
-            }).toList();
-        }
-        if (category != null && !category.isBlank() && !category.equalsIgnoreCase("all")) {
-            String categoryNorm = category.trim().toLowerCase();
-            list = list.stream().filter(r -> r.getCategory() != null && r.getCategory().toLowerCase().contains(categoryNorm)).toList();
-        }
-        if (managerId != null && !isAll(managerId)) list = list.stream().filter(r -> r.getRecipient() != null && managerId.equals(r.getRecipient().getManagerId())).toList();
+        list = RecognitionQueryService.filter(list, recipientId, senderId, role, status, category, managerId, null, null, null);
         if (list.isEmpty()) {
             return ResponseEntity.ok(List.of());
         }
@@ -409,21 +353,7 @@ public class RecognitionController {
         } else {
             list = recognitionRepository.findAllWithRelations(Pageable.unpaged()).getContent();
         }
-        if (recipientId != null && !isAll(recipientId)) list = list.stream().filter(r -> recipientId.equals(r.getRecipientId())).toList();
-        if (senderId != null && !isAll(senderId)) list = list.stream().filter(r -> senderId.equals(r.getSenderId())).toList();
-        if (role != null && !role.isBlank() && !role.equalsIgnoreCase("all")) list = list.stream().filter(r -> r.getRecipient() != null && role.equalsIgnoreCase(r.getRecipient().getRole())).toList();
-        if (status != null && !status.isBlank() && !status.equalsIgnoreCase("all")) {
-            String statusNorm = status.trim().toUpperCase();
-            list = list.stream().filter(r -> {
-                String s = r.getApprovalStatus();
-                return s != null && statusNorm.equals(s.trim().toUpperCase());
-            }).toList();
-        }
-        if (category != null && !category.isBlank() && !category.equalsIgnoreCase("all")) {
-            String categoryNorm = category.trim().toLowerCase();
-            list = list.stream().filter(r -> r.getCategory() != null && r.getCategory().toLowerCase().contains(categoryNorm)).toList();
-        }
-        if (managerId != null && !isAll(managerId)) list = list.stream().filter(r -> r.getRecipient() != null && managerId.equals(r.getRecipient().getManagerId())).toList();
+        list = RecognitionQueryService.filter(list, recipientId, senderId, role, status, category, managerId, null, null, null);
         if (list.isEmpty()) {
             return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=empty.toon")
@@ -515,60 +445,10 @@ public class RecognitionController {
             .filter(r -> points == null || points.toString().equalsIgnoreCase("all") || (r.getAwardPoints() != null && r.getAwardPoints().equals(points)))
             .filter(r -> status == null || status.equalsIgnoreCase("all") || (r.getApprovalStatus() != null && r.getApprovalStatus().equalsIgnoreCase(status)))
             .toList();
-        // Map to DTOs
-        List<RecognitionChartDTO> chartData = filtered.stream()
-            .map(r -> new RecognitionChartDTO(r.getSentAt(), r.getAwardPoints(), r.getRecipientId(), r.getSenderId(), r.getApprovalStatus(), r.getLevel()))
-            .toList();
-        // Group by time bucket
-        java.util.Map<String, Integer> timeSeries = new java.util.LinkedHashMap<>();
-        for (int i = iterations - 1; i >= 0; i--) {
-            String label;
-            java.time.LocalDate bucketDate;
-            switch (groupBy.toLowerCase()) {
-                case "weeks" -> {
-                    bucketDate = java.time.LocalDate.now().minusWeeks(i);
-                    label = bucketDate.with(java.time.DayOfWeek.MONDAY).toString();
-                }
-                case "months" -> {
-                    bucketDate = java.time.LocalDate.now().minusMonths(i).withDayOfMonth(1);
-                    label = bucketDate.toString();
-                }
-                case "years" -> {
-                    bucketDate = java.time.LocalDate.now().minusYears(i).withDayOfYear(1);
-                    label = String.valueOf(bucketDate.getYear());
-                }
-                default -> {
-                    bucketDate = java.time.LocalDate.now().minusDays(i);
-                    label = bucketDate.toString();
-                }
-            }
-            timeSeries.put(label, 0);
-        }
-        for (RecognitionChartDTO r : chartData) {
-            java.time.Instant sent = r.getSentAt();
-            if (sent == null) continue;
-            java.time.LocalDate sentDate = sent.atZone(java.time.ZoneOffset.UTC).toLocalDate();
-            String label;
-            switch (groupBy.toLowerCase()) {
-                case "weeks" -> label = sentDate.with(java.time.DayOfWeek.MONDAY).toString();
-                case "months" -> label = sentDate.withDayOfMonth(1).toString();
-                case "years" -> label = String.valueOf(sentDate.getYear());
-                default -> label = sentDate.toString();
-            }
-            timeSeries.computeIfPresent(label, (k, v) -> v + 1);
-        }
-        String title = "Recognitions";
-        String yLabel = "count";
-        byte[] png = chartService.renderTimeSeriesChart(timeSeries, title, groupBy, yLabel);
+        Map<String,Integer> timeSeries = TimeSeriesAggregator.bucketize(filtered, groupBy, iterations);
+        byte[] png = chartService.renderTimeSeriesChart(timeSeries, "Recognitions", groupBy, "count");
         String fname = "recognition_graph-" + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("dd-MM-yyyy-HH.mm")) + ".png";
         fileStorageService.storeGraph(fname, png);
         return ResponseEntity.ok().contentType(MediaType.IMAGE_PNG).body(png);
-    }
-
-    // Helper method for 'all' check
-    private boolean isAll(Object param) {
-        if (param == null) return false;
-        if (param instanceof String s) return s.equalsIgnoreCase("all");
-        return false;
     }
 }
