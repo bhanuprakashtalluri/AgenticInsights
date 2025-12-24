@@ -32,7 +32,6 @@ public class LlmRecognitionService {
     @Value("${spring.ai.openai.chat.options.model}")
     private String openAiModel;
 
-    // New: feature flag to control hybrid (NLP + heuristics) vs LLM-first behavior
     @Value("${springai.chatbot.hybrid:false}")
     private boolean hybridMode;
 
@@ -60,6 +59,7 @@ public class LlmRecognitionService {
     }
 
     public LlmExtractionResult extract(String userInput, Map<String, String> knownEntities, String conversationSummary) {
+        log.info("[LLM] extract: input='{}' known={}", userInput, safe(knownEntities));
         Map<String, String> merged = new HashMap<>();
         if (knownEntities != null) merged.putAll(knownEntities);
         // Preserve raw text for downstream services
@@ -69,32 +69,39 @@ public class LlmRecognitionService {
         if (hybridMode) {
             Map<String, Object> nlpParsed = nlpService.parse(userInput);
             @SuppressWarnings("unchecked") Map<String, String> nlpEntities = (Map<String, String>) nlpParsed.getOrDefault("entities", Map.of());
+            log.info("[LLM] hybrid pre-merge NLP entities: {}", nlpEntities);
             merged.putAll(nlpEntities);
             // Heuristic population for common patterns before calling the LLM
             applyHeuristics(userInput, merged);
+            log.info("[LLM] hybrid heuristics applied: {}", merged);
         }
 
         List<String> missingNow = computeMissingFields(merged);
         if (missingNow.isEmpty()) {
+            log.info("[LLM] extract: all fields present, skipping LLM call: {}", merged);
             return new LlmExtractionResult(merged, List.of(), true, null);
         }
 
         String prompt = buildPrompt(userInput, merged, conversationSummary);
+        log.info("[LLM] call prompt (model={}, temp={}): {}", openAiModel, followupTemperature, prompt);
         String rawResponse = callGroqDirect(prompt);
+        log.info("[LLM] raw response: {}", trim(rawResponse));
 
         // IMPORTANT: Do not fallback to Spring AI OpenAiChatClient here to avoid strict Usage mapping issues with Groq
         if (rawResponse == null || rawResponse.isBlank()) {
-            log.warn("Groq direct call returned no content; proceeding with {} result", hybridMode ? "heuristics-only" : "llm-first placeholder");
+            log.warn("[LLM] empty response, falling back with current merged fields");
             List<String> stillMissing = computeMissingFields(merged);
             return new LlmExtractionResult(merged, stillMissing, stillMissing.isEmpty(), stillMissing.isEmpty() ? null : buildFollowupPrompt(stillMissing));
         }
 
         ExtractionPayload payload = parseStructuredResponse(rawResponse);
+        log.info("[LLM] parsed payload: fields={}, missing={}, followup={}", payload.fields(), payload.missing(), payload.followupPrompt());
         merged.putAll(payload.fields);
 
         List<String> missingFields = payload.missing.isEmpty() ? computeMissingFields(merged) : payload.missing;
         boolean complete = missingFields.isEmpty();
         String followup = complete ? null : (payload.followupPrompt != null ? payload.followupPrompt : buildFollowupPrompt(missingFields));
+        log.info("[LLM] extract: merged={} complete={} followup={} ", merged, complete, followup);
 
         return new LlmExtractionResult(merged, missingFields, complete, followup);
     }
@@ -105,6 +112,7 @@ public class LlmRecognitionService {
      * roleFilter, everyone, scope, senderSelf, recipientSelf, senderEmail, recipientEmail, senderName, recipientName, id, rawText).
      */
     public Map<String, String> extractQueryEntities(String userInput, Map<String, String> knownEntities) {
+        log.info("[LLM] extractQueryEntities: input='{}' known={}", userInput, safe(knownEntities));
         Map<String, String> merged = new HashMap<>();
         if (knownEntities != null) merged.putAll(knownEntities);
         // Always include raw text for downstream enrichment logic
@@ -113,23 +121,30 @@ public class LlmRecognitionService {
         if (hybridMode) {
             Map<String, Object> nlpParsed = nlpService.parse(userInput);
             @SuppressWarnings("unchecked") Map<String, String> nlpEntities = (Map<String, String>) nlpParsed.getOrDefault("entities", Map.of());
+            log.info("[LLM] hybrid NLP entities: {}", nlpEntities);
             merged.putAll(nlpEntities);
         }
 
         String prompt = buildQueryPrompt(userInput, merged);
+        log.info("[LLM] query prompt (model={}, temp={}): {}", openAiModel, followupTemperature, prompt);
         String raw = callGroqDirect(prompt);
+        log.info("[LLM] query raw response: {}", trim(raw));
         if (raw == null || raw.isBlank()) {
             return merged; // fallback to what we have (knownEntities and possibly NLP)
         }
-        // Reuse the structured response parser; we only care about the 'fields' object
         ExtractionPayload payload = parseStructuredResponse(raw);
+        log.info("[LLM] query parsed payload: fields={} missing={} followup={}", payload.fields(), payload.missing(), payload.followupPrompt());
         if (payload.fields() != null && !payload.fields().isEmpty()) {
             merged.putAll(payload.fields());
         }
         // Normalize common booleans/text
         normalizeQueryEntities(merged);
+        log.info("[LLM] extractQueryEntities: output={}", merged);
         return merged;
     }
+
+    private static String trim(String s) { if (s == null) return null; return (s.length() > 600 ? s.substring(0,600) + "..." : s); }
+    private static Map<String, String> safe(Map<String, String> m) { return (m == null) ? Map.of() : new HashMap<>(m); }
 
     private void applyHeuristics(String text, Map<String, String> e) {
         if (text == null) return;

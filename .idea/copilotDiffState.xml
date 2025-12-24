@@ -71,6 +71,30 @@
             </PendingDiffInfo>
           </value>
         </entry>
+        <entry key="$PROJECT_DIR$/src/main/resources/db/migration/V2__add_default_points_level_to_recognition_type.sql">
+          <value>
+            <PendingDiffInfo>
+              <option name="filePath" value="$PROJECT_DIR$/src/main/resources/db/migration/V2__add_default_points_level_to_recognition_type.sql" />
+              <option name="updatedContent" value="ALTER TABLE recognition_type ADD COLUMN default_points INTEGER;&#10;ALTER TABLE recognition_type ADD COLUMN default_level VARCHAR(255);" />
+            </PendingDiffInfo>
+          </value>
+        </entry>
+        <entry key="$PROJECT_DIR$/src/main/resources/db/migration/V3__recognition_type_options.sql">
+          <value>
+            <PendingDiffInfo>
+              <option name="filePath" value="$PROJECT_DIR$/src/main/resources/db/migration/V3__recognition_type_options.sql" />
+              <option name="updatedContent" value="CREATE TABLE recognition_type_option (&#10;    id BIGSERIAL PRIMARY KEY,&#10;    recognition_type_id BIGINT NOT NULL REFERENCES recognition_type(id) ON DELETE CASCADE,&#10;    level VARCHAR(255),&#10;    points INTEGER,&#10;    UNIQUE(recognition_type_id, level, points)&#10;);&#10;" />
+            </PendingDiffInfo>
+          </value>
+        </entry>
+        <entry key="$PROJECT_DIR$/src/main/resources/db/migration/V4__optimize_recognition_type_enum.sql">
+          <value>
+            <PendingDiffInfo>
+              <option name="filePath" value="$PROJECT_DIR$/src/main/resources/db/migration/V4__optimize_recognition_type_enum.sql" />
+              <option name="updatedContent" value="ALTER TABLE recognition_type DROP COLUMN IF EXISTS default_points;&#10;ALTER TABLE recognition_type DROP COLUMN IF EXISTS default_level;&#10;ALTER TABLE recognition_type_option ALTER COLUMN level TYPE VARCHAR(32);&#10;-- Optionally, add a check constraint for allowed values&#10;-- ALTER TABLE recognition_type_option ADD CONSTRAINT chk_level CHECK (level IN ('GOLD', 'SILVER', 'BRONZE', 'NONE'));&#10;" />
+            </PendingDiffInfo>
+          </value>
+        </entry>
       </map>
     </option>
   </component>

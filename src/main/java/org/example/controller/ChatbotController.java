@@ -11,19 +11,22 @@ import org.example.repository.EmployeeRepository;
 import org.example.model.RecognitionType;
 import org.example.repository.RecognitionTypeRepository;
 import org.example.repository.UserRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.web.bind.annotation.*;
+import org.example.service.RecognitionQueryService;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.*;
 
 @RestController
 @RequestMapping("/api/chatbot")
 public class ChatbotController {
-    private static final Logger log = LoggerFactory.getLogger(ChatbotController.class);
 
     private final ChatHistoryService history;
     private final CreateRecognitionService createService;
@@ -36,8 +39,12 @@ public class ChatbotController {
     private final ExtractionPipeline extractionPipeline;
     private final PendingFlowService pendingFlowService;
     private final org.example.service.AccessControlService access = new org.example.service.AccessControlService();
+    private final RecognitionQueryService recognitionQueryService;
 
-    public ChatbotController(ChatHistoryService history, CreateRecognitionService createService, LlmRecognitionService llmService, EmployeeRepository employeeRepository, RecognitionTypeRepository recognitionTypeRepository, UserRepository userRepository, UserService userService) {
+    private static final ObjectMapper mapper = new ObjectMapper();
+    private static final Logger log = LoggerFactory.getLogger(ChatbotController.class);
+
+    public ChatbotController(ChatHistoryService history, CreateRecognitionService createService, LlmRecognitionService llmService, EmployeeRepository employeeRepository, RecognitionTypeRepository recognitionTypeRepository, UserRepository userRepository, UserService userService, RecognitionQueryService recognitionQueryService) {
         this.history = history;
         this.createService = createService;
         this.llmService = llmService;
@@ -48,6 +55,7 @@ public class ChatbotController {
         this.employeeResolutionService = new EmployeeResolutionService(employeeRepository);
         this.extractionPipeline = new ExtractionPipeline(llmService);
         this.pendingFlowService = new PendingFlowService(llmService);
+        this.recognitionQueryService = recognitionQueryService;
     }
 
     public record ChatRequest(String message) {}
@@ -62,18 +70,28 @@ public class ChatbotController {
     @PostMapping("/message")
     public ResponseEntity<ChatResponse> message(@RequestBody ChatRequest req, Authentication auth) {
         try {
-            log.info("[Chatbot] Incoming /message request: {}", req.message());
             String userEmail = (auth != null ? auth.getName() : "anonymous");
+            // 1. Log incoming user query
+            log.info("USER_QUERY: {}", mapper.writeValueAsString(Map.of("user", userEmail, "query", req.message())));
             history.append(userEmail, "user", req.message());
 
-            // Unified extraction pipeline: LLM-first -> deterministic -> normalize
+            // 2. Extraction pipeline: intent/object detection
             Map<String, String> initialEntities = extractionPipeline.detectIntentAndObject(req.message());
             initialEntities = extractionPipeline.extractDeterministicData(initialEntities);
             extractionPipeline.normalizeEntities(initialEntities);
-
+            // 3. Log extraction step result
+            log.info("EXTRACTION_STEP: {}", mapper.writeValueAsString(Map.of(
+                "step", "intent_object_detection",
+                "entities", initialEntities,
+                "confidence", initialEntities.getOrDefault("confidence", "unknown")
+            )));
+            // 4. LLM status: was LLM called?
+            boolean llmCalled = false;
+            // Only log detected intent and errors
             String intent = Optional.ofNullable(initialEntities.get("intent")).orElse("help");
-            log.info("[Chatbot] Detected intent: {}", intent);
             initialEntities.putIfAbsent("rawText", req.message());
+
+            log.info("Detected Intent: {} | Object: {}", initialEntities.get("intent"), initialEntities.get("object"));
 
             ChatHistoryService.PendingCreate pending = history.getPendingCreate(userEmail);
 
@@ -81,7 +99,6 @@ public class ChatbotController {
             if ("update".equalsIgnoreCase(intent)
                 && ("employee".equalsIgnoreCase(initialEntities.get("object"))
                     || "employees".equalsIgnoreCase(initialEntities.get("object")))) {
-                log.info("[Chatbot] Employee update intent handling for rawText='{}'", initialEntities.get("rawText"));
                 Map<String,String> entities = new HashMap<>(initialEntities);
                 String raw = Optional.ofNullable(entities.get("rawText")).orElse("");
                 // Pattern: "change the manager of John Doe from David Brown to Carol Wiliams"
@@ -93,21 +110,15 @@ public class ChatbotController {
                     String employeeName = changeMgr.group(1).trim().replaceAll("\\s+", " ");
                     String oldManagerName = changeMgr.group(2).trim().replaceAll("\\s+", " ");
                     String newManagerName = changeMgr.group(3).trim().replaceAll("\\s+", " ");
-                    log.info("[Chatbot] Parsed manager-change phrase -> employee='{}', oldManager='{}', newManager='{}'",
-                             employeeName, oldManagerName, newManagerName);
                     // Resolve employee
                     Optional<org.example.model.Employee> empOpt = Optional.empty();
                     String[] empParts = employeeName.split(" ");
                     if (empParts.length >= 2) {
                         empOpt = employeeRepository.findByFirstNameAndLastName(empParts[0], empParts[empParts.length - 1]);
-                        log.info("[Chatbot] Lookup employee '{} {}': {}",
-                                 empParts[0], empParts[empParts.length - 1], empOpt.isPresent() ? "FOUND" : "NOT FOUND");
                         // Fallback: infer email first.last@company.com if not found
                         if (empOpt.isEmpty()) {
                             String inferredEmail = (empParts[0] + "." + empParts[empParts.length - 1] + "@company.com").toLowerCase();
                             empOpt = employeeRepository.findByEmail(inferredEmail);
-                            log.info("[Chatbot] Fallback lookup employee by email '{}': {}",
-                                     inferredEmail, empOpt.isPresent() ? "FOUND" : "NOT FOUND");
                         }
                     }
                     // Resolve new manager
@@ -115,21 +126,17 @@ public class ChatbotController {
                     String[] mgrParts = newManagerName.split(" ");
                     if (mgrParts.length >= 2) {
                         mgrOpt = employeeRepository.findByFirstNameAndLastName(mgrParts[0], mgrParts[mgrParts.length - 1]);
-                        log.info("[Chatbot] Lookup new manager '{} {}': {}", mgrParts[0], mgrParts[mgrParts.length - 1], mgrOpt.isPresent() ? "FOUND" : "NOT FOUND");
                         if (mgrOpt.isEmpty()) {
                             String inferredMgrEmail = (mgrParts[0] + "." + mgrParts[mgrParts.length - 1] + "@company.com").toLowerCase();
                             mgrOpt = employeeRepository.findByEmail(inferredMgrEmail);
-                            log.info("[Chatbot] Fallback lookup new manager by email '{}': {}", inferredMgrEmail, mgrOpt.isPresent() ? "FOUND" : "NOT FOUND");
                         }
                         // Additional fallback: try alternate spellings (e.g., Williams for Wiliams)
                         if (mgrOpt.isEmpty() && mgrParts[mgrParts.length - 1].endsWith("s")) {
                             String altLastName = mgrParts[mgrParts.length - 1].replace("s", "");
                             mgrOpt = employeeRepository.findByFirstNameAndLastName(mgrParts[0], altLastName);
-                            log.info("[Chatbot] Fallback lookup new manager by alt last name '{} {}': {}", mgrParts[0], altLastName, mgrOpt.isPresent() ? "FOUND" : "NOT FOUND");
                             if (mgrOpt.isEmpty()) {
                                 String altEmail = (mgrParts[0] + "." + altLastName + "@company.com").toLowerCase();
                                 mgrOpt = employeeRepository.findByEmail(altEmail);
-                                log.info("[Chatbot] Fallback lookup new manager by alt email '{}': {}", altEmail, mgrOpt.isPresent() ? "FOUND" : "NOT FOUND");
                             }
                         }
                         // Fallback: try to find by role if still not found
@@ -139,7 +146,6 @@ public class ChatbotController {
                                 String role = candidate.getRole();
                                 if (("manager".equalsIgnoreCase(role) || "teamlead".equalsIgnoreCase(role)) && candidate.getFirstName().equalsIgnoreCase(mgrParts[0]) && candidate.getLastName().toLowerCase().contains(mgrParts[mgrParts.length - 1].toLowerCase())) {
                                     mgrOpt = Optional.of(candidate);
-                                    log.info("[Chatbot] Fallback lookup new manager by role and partial last name: {} {}", candidate.getFirstName(), candidate.getLastName());
                                     break;
                                 }
                             }
@@ -157,7 +163,6 @@ public class ChatbotController {
                                     // Fuzzy: substring containment or Levenshtein distance <= 2
                                     if ((candFirst.contains(targetFirst) || targetFirst.contains(candFirst)) && (candLast.contains(targetLast) || targetLast.contains(candLast) || levenshteinDistance(candLast, targetLast) <= 2)) {
                                         mgrOpt = Optional.of(candidate);
-                                        log.info("[Chatbot] Fuzzy fallback lookup new manager: {} {}", candidate.getFirstName(), candidate.getLastName());
                                         break;
                                     }
                                 }
@@ -179,7 +184,6 @@ public class ChatbotController {
                     entities.put("id", String.valueOf(emp.getId()));
                     if (emp.getEmail() != null) entities.put("email", emp.getEmail());
                     entities.put("managerId", String.valueOf(mgr.getId()));
-                    log.info("[Chatbot] Resolved manager change: employeeId={}, newManagerId={}", emp.getId(), mgr.getId());
                     ChatResponse resp = updateEmployeeViaChat(entities, auth);
                     history.append(userEmail, "bot", resp.reply());
                     return ResponseEntity.ok(resp);
@@ -190,6 +194,7 @@ public class ChatbotController {
             // --- End: Employee update intent ---
 
             // --- Begin: Employee create multi-turn flow ---
+            log.info("[Chatbot] Entry: Employee create multi-turn flow");
             if (pending != null && "employee".equals(pending.entities.getOrDefault("pendingType", ""))) {
                 // Resume pending employee creation
                 Map<String, String> fields = new HashMap<>(pending.entities);
@@ -301,7 +306,64 @@ public class ChatbotController {
                 return ResponseEntity.ok(resp);
             }
 
+            // --- Begin: List/Show employees ---
+            log.info("[Chatbot] Entry: List/Show employees");
+            if (("list".equalsIgnoreCase(intent) || "show".equalsIgnoreCase(intent))
+                && ("employee".equalsIgnoreCase(initialEntities.get("object")) || "employees".equalsIgnoreCase(initialEntities.get("object")))) {
+                log.info("[Chatbot] Handling list/show employees with entities {}", initialEntities);
+                boolean everyone = "true".equalsIgnoreCase(initialEntities.getOrDefault("everyone", "false"));
+                boolean managerSelf = "true".equalsIgnoreCase(initialEntities.getOrDefault("managerSelf", "false"));
+                String roleFilter = Optional.ofNullable(initialEntities.get("roleFilter")).orElse("");
+                org.example.model.Employee actor = auth != null ? employeeRepository.findByEmail(auth.getName()).orElse(null) : null;
+                List<org.example.model.Employee> all = employeeRepository.findAll();
+                java.util.stream.Stream<org.example.model.Employee> stream = all.stream();
+                if (!everyone) {
+                    if (managerSelf && actor != null) {
+                        stream = stream.filter(e -> Objects.equals(e.getManagerId(), actor.getId()));
+                    }
+                }
+                if (roleFilter != null && !roleFilter.isBlank()) {
+                    String rf = roleFilter.toLowerCase();
+                    stream = stream.filter(e -> Optional.ofNullable(e.getRole()).orElse("").toLowerCase().contains(rf));
+                }
+                List<Map<String, Object>> items = stream.map(e -> {
+                    Map<String,Object> m = new LinkedHashMap<>();
+                    m.put("id", e.getId());
+                    m.put("firstName", e.getFirstName());
+                    m.put("lastName", e.getLastName());
+                    m.put("email", e.getEmail());
+                    m.put("role", e.getRole());
+                    m.put("unitId", e.getUnitId());
+                    m.put("managerId", e.getManagerId());
+                    m.put("joiningDate", e.getJoiningDate()!=null?e.getJoiningDate().toString():null);
+                    m.put("createdAt", e.getCreatedAt()!=null?e.getCreatedAt().toString():null);
+                    return m;
+                }).toList();
+                String msg = items.isEmpty() ? "No employees found." : ("Employees (" + items.size() + "):");
+                history.append(userEmail, "bot", msg);
+                return ResponseEntity.ok(new ChatResponse(msg, items, initialEntities));
+            }
+            // --- End: List/Show employees ---
+
+            // --- Begin: List/Show recognitions ---
+            log.info("[Chatbot] Entry: List/Show recognitions");
+            if (("list".equalsIgnoreCase(intent) || "show".equalsIgnoreCase(intent))
+                && ("recognition".equalsIgnoreCase(initialEntities.get("object")) || "recognitions".equalsIgnoreCase(initialEntities.get("object")))) {
+                log.info("[Chatbot] Handling list/show recognitions with entities {}", initialEntities);
+                Map<String,String> filters = new HashMap<>();
+                for (String k : List.of("status","category","senderEmail","recipientEmail","senderName","recipientName","type","level")) {
+                    String v = initialEntities.get(k);
+                    if (v != null && !v.isBlank()) filters.put(k, v);
+                }
+                List<Map<String,Object>> items = recognitionQueryService.search(filters, auth);
+                String msg = items.isEmpty() ? "No recognitions found." : ("Recognitions (" + items.size() + "):");
+                history.append(userEmail, "bot", msg);
+                return ResponseEntity.ok(new ChatResponse(msg, items, initialEntities));
+            }
+            // --- End: List/Show recognitions ---
+
             // --- Begin: Recognition Type update multi-turn flow (resume) ---
+            log.info("[Chatbot] Entry: Recognition Type update multi-turn flow");
             if (pending != null && "recognition_type_update".equals(pending.entities.getOrDefault("pendingType", ""))) {
                 Map<String, String> fields = pendingFlowService.resumeWithPinned(pending, req.message());
                 extractionPipeline.normalizeEntities(fields);
@@ -915,11 +977,11 @@ public class ChatbotController {
             // --- End: Recognition Type CRED intent ---
 
             // Default: handle unrecognized intent with help prompt
+            log.info("[Chatbot] Entry: Default/Help path");
             String helpPrompt = "I'm sorry, I didn't quite understand that. You can ask me to create an employee or recognition, or ask about history. For example: 'Create employee John Doe', 'Recognize Jane Doe', or 'Show me my history'.";
             return ResponseEntity.ok(new ChatResponse(helpPrompt, List.of(), initialEntities));
         } catch (Exception e) {
             String msg = "Error processing request: " + e.getMessage();
-            log.error(msg, e);
             return ResponseEntity.internalServerError().body(new ChatResponse(msg, List.of(), Collections.emptyMap()));
         }
     }
@@ -934,10 +996,10 @@ public class ChatbotController {
             Long unitId = null;
             Long managerId = null;
             if (entities.get("unitId") != null && !entities.get("unitId").isBlank()) {
-                try { unitId = Long.parseLong(entities.get("unitId")); } catch (Exception ex) { log.warn("Invalid unitId: {}", entities.get("unitId")); }
+                try { unitId = Long.parseLong(entities.get("unitId")); } catch (Exception ex) { }
             }
             if (entities.get("managerId") != null && !entities.get("managerId").isBlank()) {
-                try { managerId = Long.parseLong(entities.get("managerId")); } catch (Exception ex) { log.warn("Invalid managerId: {}", entities.get("managerId")); }
+                try { managerId = Long.parseLong(entities.get("managerId")); } catch (Exception ex) { }
             }
             // Infer unitId from manager if not provided
             if (unitId == null && managerId != null) {
@@ -956,7 +1018,7 @@ public class ChatbotController {
                     } else if (jd.matches("\\d{2}/\\d{2}/\\d{4}")) {
                         joiningDate = java.time.LocalDate.parse(jd, java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy"));
                     }
-                } catch (Exception ex) { log.warn("Invalid joiningDate: {}", jd); }
+                } catch (Exception ex) { }
             }
             java.time.Instant createdAt = java.time.Instant.now();
             if (joiningDate == null) joiningDate = java.time.LocalDate.now();
@@ -993,12 +1055,10 @@ public class ChatbotController {
             emp.setManagerId(managerId);
             emp.setJoiningDate(joiningDate); // always set, default to now if not provided
             emp.setCreatedAt(createdAt); // requires model support
-            log.info("[Chatbot] Creating employee: firstName={}, lastName={}, email={}, role={}, unitId={}, managerId={}, joiningDate={}, createdAt={}", firstName, lastName, email, roleStr, unitId, managerId, joiningDate, createdAt);
             org.example.model.Employee saved = employeeRepository.save(emp);
             // Create corresponding user if missing
             try {
                 if (!userRepository.existsByUsername(saved.getEmail())) {
-                    log.info("[Chatbot] Provisioning user for new employee: id={}, email={}, role={}", saved.getId(), saved.getEmail(), saved.getRole());
                     org.example.model.User u = new org.example.model.User();
                     u.setUsername(saved.getEmail());
                     String rolePlain = Optional.ofNullable(saved.getRole()).orElse("employee").toLowerCase();
@@ -1012,9 +1072,6 @@ public class ChatbotController {
                     };
                     u.setPassword(defaultPassword);
                     org.example.model.User savedUser = userService.save(u); // bcrypt hashing inside
-                    log.info("[Chatbot] User provisioned: id={}, username={} (roles={})", savedUser.getId(), savedUser.getUsername(), java.util.Arrays.toString(savedUser.getRoles()));
-                } else {
-                    log.info("[Chatbot] Skipping user provision: username already exists: {}", saved.getEmail());
                 }
             } catch (Exception ex) {
                 log.error("[Chatbot] Failed to provision user for employee {} with email {}: {}", saved.getId(), saved.getEmail(), ex.getMessage(), ex);
@@ -1031,7 +1088,6 @@ public class ChatbotController {
             item.put("createdAt", saved.getCreatedAt() != null ? saved.getCreatedAt().toString() : null);
             return new ChatResponse("Employee created.", List.of(item), entities);
         } catch (Exception ex) {
-            log.error("[Chatbot] Failed to create employee", ex);
             return new ChatResponse("Failed to create employee: " + ex.getMessage(), List.of(), entities);
         }
     }
@@ -1061,10 +1117,10 @@ public class ChatbotController {
             UUID uuid = null;
             String email = entities.get("email");
             if (entities.get("id") != null && !entities.get("id").isBlank()) {
-                try { id = Long.parseLong(entities.get("id")); } catch (Exception ex) { log.warn("Invalid id: {}", entities.get("id")); }
+                try { id = Long.parseLong(entities.get("id")); } catch (Exception ex) { }
             }
             if (entities.get("uuid") != null && !entities.get("uuid").isBlank()) {
-                try { uuid = UUID.fromString(entities.get("uuid")); } catch (Exception ex) { log.warn("Invalid uuid: {}", entities.get("uuid")); }
+                try { uuid = UUID.fromString(entities.get("uuid")); } catch (Exception ex) { }
             }
             Optional<org.example.model.Employee> opt = Optional.empty();
             if (id != null) opt = employeeRepository.findById(id);
@@ -1104,7 +1160,7 @@ public class ChatbotController {
                     } else if (jd.matches("\\d{2}/\\d{2}/\\d{4}")) {
                         e.setJoiningDate(java.time.LocalDate.parse(jd, java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy")));
                     }
-                } catch (Exception ex) { log.warn("Invalid joiningDate: {}", jd); }
+                } catch (Exception ex) { }
             }
             org.example.model.Employee saved = employeeRepository.save(e);
             Map<String,Object> item = new LinkedHashMap<>();
@@ -1119,7 +1175,6 @@ public class ChatbotController {
             item.put("createdAt", saved.getCreatedAt() != null ? saved.getCreatedAt().toString() : null);
             return new ChatResponse("Employee updated.", List.of(item), entities);
         } catch (Exception ex) {
-            log.error("[Chatbot] Failed to update employee", ex);
             return new ChatResponse("Failed to update employee: " + ex.getMessage(), List.of(), entities);
         }
     }
@@ -1151,7 +1206,6 @@ public class ChatbotController {
             employeeRepository.deleteById(target.getId());
             return new ChatResponse("Employee deleted.", List.of(Map.of("id", target.getId())), entities);
         } catch (Exception ex) {
-            log.error("[Chatbot] Failed to delete employee", ex);
             return new ChatResponse("Failed to delete employee: " + ex.getMessage(), List.of(), entities);
         }
     }
@@ -1174,6 +1228,15 @@ public class ChatbotController {
             }
         }
         return costs[b.length()];
+    }
+
+    private boolean shouldCallLlm(Map<String, String> entities) {
+        // Implement logic to decide if LLM should be called based on entities or intent/object
+        // For now, always call LLM if intent/object is missing or confidence is low
+        String intent = entities.getOrDefault("intent", "");
+        String object = entities.getOrDefault("object", "");
+        String confidence = entities.getOrDefault("confidence", "high");
+        return intent.isBlank() || object.isBlank() || "low".equalsIgnoreCase(confidence);
     }
 }
 
